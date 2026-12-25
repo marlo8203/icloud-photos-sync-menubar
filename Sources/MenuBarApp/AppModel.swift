@@ -69,6 +69,11 @@ final class AppModel: ObservableObject {
     private var problemCleared = true
     private var lastLogTriggerAt = Date.distantPast
     private var recoveryTask: Task<Void, Never>?
+    /// raised to ask the app to open the Settings window (the label view of the menu bar item reacts to it)
+    @Published var settingsRequest = 0
+    /// when the last "sign in again" notification was shown: a banner can be missed, but hourly ones are noise
+    private var lastSignInNoticeAt: Date?
+    private let signInNoticeInterval: TimeInterval = 6 * 3600
     private let retryDelays: [UInt64] = [30, 120, 300, 900, 1800]
 
     // The Mac just woke up and the network is not there yet: the first attempts then fail at once and the
@@ -80,12 +85,16 @@ final class AppModel: ObservableObject {
         Prefs.registerDefaults()
         if Bundle.main.bundleIdentifier != nil {
             let center = UNUserNotificationCenter.current()
-            center.requestAuthorization(options: [.alert]) { _, _ in }
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
             center.delegate = notificationDelegate
             notificationDelegate.onAction = { [weak self] action in
                 Task { @MainActor in self?.handleNotificationAction(action) }
             }
             center.setNotificationCategories([
+                UNNotificationCategory(
+                    identifier: "SIGN_IN",
+                    actions: [UNNotificationAction(identifier: "openSettings", title: "Open Settings", options: [.foreground])],
+                    intentIdentifiers: [], options: []),
                 UNNotificationCategory(
                     identifier: "CONFIRM_DELETE",
                     actions: [
@@ -450,9 +459,18 @@ final class AppModel: ObservableObject {
         if failure.kind == .authRequired { UserDefaults.standard.removeObject(forKey: Prefs.linkedAccount) }
         set(.error(failure.summary))
         guard UserDefaults.standard.bool(forKey: Prefs.notifyOnError) else { return }
+        if failure.kind == .authRequired {
+            // icloudpd keeps failing the same way every pass, so remind now and then and not every hour
+            if let last = lastSignInNoticeAt, Date().timeIntervalSince(last) < signInNoticeInterval { return }
+            lastSignInNoticeAt = Date()
+            notify("Sign in to iCloud again",
+                   failure.summary + ". Syncing is paused until you sign in: Settings, General, Account, “Link Account”.",
+                   category: "SIGN_IN")
+            return
+        }
         var body = failure.summary + "."
         switch failure.kind {
-        case .authRequired: body += " Open Settings, General and choose “Sign in…”."
+        case .authRequired: break
         case .portInUse: body += " Close the other program or restart your Mac."
         default: body += " Automatic recovery did not help."
         }
@@ -637,6 +655,9 @@ final class AppModel: ObservableObject {
         case "skipDelete": AppLog.write("deletion skipped by the user")
         case "confirmMirror": runSerialized { await self.confirmPendingMirror() }
         case "skipMirror": AppLog.write("deleting what was deleted in iCloud skipped by the user")
+        case "openSettings":
+            settingsRequest += 1
+            NSApp.activate(ignoringOtherApps: true)
         default: break
         }
     }
@@ -1010,6 +1031,7 @@ final class AppModel: ObservableObject {
         switch new {
         case .idle, .syncing, .waiting:
             // the sync works, so the Apple ID is linked
+            lastSignInNoticeAt = nil
             let user = (UserDefaults.standard.string(forKey: Prefs.username) ?? "").trimmingCharacters(in: .whitespaces)
             if !user.isEmpty, UserDefaults.standard.string(forKey: Prefs.linkedAccount) != user {
                 UserDefaults.standard.set(user, forKey: Prefs.linkedAccount)

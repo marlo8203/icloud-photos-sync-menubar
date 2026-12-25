@@ -10,12 +10,25 @@ struct ICloudpdMenuBarApp: App {
         MenuBarExtra {
             PanelView().environmentObject(model)
         } label: {
-            Image(systemName: model.iconName).modifier(DocLauncher())
+            Image(systemName: model.iconName).modifier(DocLauncher()).modifier(SettingsOpener(model: model))
         }
         .menuBarExtraStyle(.window)
 
         Window("Photos Sync Settings", id: "settings") { SettingsView().environmentObject(model) }
         Window("iCloud deletions", id: "review") { DeleteReviewView().environmentObject(model) }
+    }
+}
+
+/// Opens the Settings window when a notification asks for it ("Open Settings" of the sign-in reminder).
+struct SettingsOpener: ViewModifier {
+    @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    func body(content: Content) -> some View {
+        content.onChange(of: model.settingsRequest) { _ in
+            openWindow(id: "settings")
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 }
 
