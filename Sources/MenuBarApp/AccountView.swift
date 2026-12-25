@@ -22,7 +22,10 @@ final class AccountModel: ObservableObject {
         busy = true
         failure = nil
         defer { busy = false; signInProcess = nil }
+        app.signingIn = true
+        defer { app.signingIn = false }
         let wasRunning = app.isRunning
+        let signInWasNeeded = app.needsSignIn
         if wasRunning { await app.stopWatchingAndWait() }
 
         Task {
@@ -39,12 +42,21 @@ final class AccountModel: ObservableObject {
         if code == 0 {
             UserDefaults.standard.set(username, forKey: Prefs.linkedAccount)
             AppLog.write("account linked")
+            cancelled = false
+            app.startWatching()  // the sync was paused while the sign-in was needed
         } else {
             failure = cancelled ? "Cancelled" : describe(output)
             AppLog.write("linking the account failed: \(failure ?? "")")
+            // what icloudpd said, so the reason can be found later (its lines have no passwords)
+            let tail = output.split(whereSeparator: \.isNewline).suffix(8).map { String($0.prefix(200)) }
+            AppLog.write("sign-in output: " + tail.joined(separator: " | "))
+            cancelled = false
+            if signInWasNeeded || !wasRunning {
+                app.signInFailed(failure ?? "Sign-in did not complete")
+            } else {
+                app.startWatching()  // the sync worked before the sign-in was started, so it goes on
+            }
         }
-        cancelled = false
-        if wasRunning { app.startWatching() }
     }
 
     private var cancelled = false
@@ -78,7 +90,9 @@ final class AccountModel: ObservableObject {
     private func describe(_ output: String) -> String {
         let failure = classifyFailure(output.split(separator: "\n").map(String.init))
         switch failure.kind {
-        case .authRequired: return "Sign-in did not complete (wrong password or code?)"
+        case .authRequired:
+            return failure.summary.contains("refusing")
+                ? failure.summary : "Sign-in did not complete (wrong password or code?)"
         case .network: return failure.summary
         case .portInUse: return "Port 8080 is busy, stop the sync and try again"
         case .other: return failure.detail.isEmpty ? "Sign-in did not complete" : String(failure.detail.suffix(120))
@@ -89,9 +103,16 @@ final class AccountModel: ObservableObject {
 /// Apple ID field and, only while the account is not linked, a "Link Account" button.
 struct AccountSection: View {
     @EnvironmentObject var app: AppModel
+
+    var body: some View { AccountSectionContent(account: app.account) }
+}
+
+private struct AccountSectionContent: View {
+    @EnvironmentObject var app: AppModel
     @AppStorage(Prefs.username) private var username = ""
     @AppStorage(Prefs.linkedAccount) private var linkedAccount = ""
-    @StateObject private var account = AccountModel()
+    /// owned by the app, so that the menu, a notification and these settings share one sign-in
+    @ObservedObject var account: AccountModel
 
     private var email: String { username.trimmingCharacters(in: .whitespaces) }
 

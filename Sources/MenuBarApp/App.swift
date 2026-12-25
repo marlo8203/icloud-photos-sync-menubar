@@ -10,25 +10,17 @@ struct ICloudpdMenuBarApp: App {
         MenuBarExtra {
             PanelView().environmentObject(model)
         } label: {
-            Image(systemName: model.iconName).modifier(DocLauncher()).modifier(SettingsOpener(model: model))
+            // "Sign in" is written next to the icon: a changed symbol alone is easy to overlook
+            HStack(spacing: 4) {
+                Image(systemName: model.iconName)
+                if model.needsSignIn { Text("Sign in") }
+            }
+            .modifier(DocLauncher())
         }
         .menuBarExtraStyle(.window)
 
         Window("Photos Sync Settings", id: "settings") { SettingsView().environmentObject(model) }
         Window("iCloud deletions", id: "review") { DeleteReviewView().environmentObject(model) }
-    }
-}
-
-/// Opens the Settings window when a notification asks for it ("Open Settings" of the sign-in reminder).
-struct SettingsOpener: ViewModifier {
-    @ObservedObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
-
-    func body(content: Content) -> some View {
-        content.onChange(of: model.settingsRequest) { _ in
-            openWindow(id: "settings")
-            NSApp.activate(ignoringOtherApps: true)
-        }
     }
 }
 
@@ -97,6 +89,12 @@ struct PanelView: View {
 
             Divider()
 
+            if model.needsSignIn {
+                Text(model.signInReason).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                PanelButton(title: model.signingIn ? "Signing in… (see your browser)" : "Sign in to iCloud…",
+                            icon: "person.crop.circle.badge.checkmark", disabled: model.signingIn) { model.signIn() }
+            }
             if model.hasProblem {
                 PanelButton(title: "View log for details", icon: "doc.text.magnifyingglass") { model.openLog() }
             }
@@ -128,6 +126,7 @@ struct PanelView: View {
                 Button { show("settings") } label: { Image(systemName: "gearshape") }
                     .buttonStyle(.bordered).clipShape(Circle()).help("Settings")
                 Menu {
+                    Button("Sign in to iCloud again…") { model.signIn() }.disabled(model.signingIn)
                     Button("Open web UI") { model.openWebUI() }.disabled(!model.isRunning)
                     Button("Open log") { model.openLog() }
                     Divider()

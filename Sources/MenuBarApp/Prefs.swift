@@ -34,6 +34,8 @@ enum Prefs {
     // notifications / advanced
     static let notifyOnInput = "notifyOnInput"
     static let notifyOnError = "notifyOnError"
+    /// open the sign-in page by itself when iCloud asks to sign in again
+    static let autoSignIn = "autoSignIn"
     static let logLevel = "logLevel"
     static let autoImportToPhotos = "autoImportToPhotos"
     static let autoDeleteICloud = "autoDeleteICloud"
@@ -84,7 +86,7 @@ enum Prefs {
             folderStructure: "{:%Y/%m/%d}", fileMatchPolicy: "name-size-dedup-with-suffix",
             livePhotoMovPolicy: "original", keepUnicode: false, alignRaw: "as-is",
             xmpSidecar: false, setExifDatetime: false,
-            notifyOnInput: true, notifyOnError: true, logLevel: "info",
+            notifyOnInput: true, notifyOnError: true, autoSignIn: true, logLevel: "info",
             autoImportToPhotos: false,
             autoDeleteICloud: false, autoDeleteDisk: false,
             confirmLargeDeletes: true, confirmThreshold: 20,

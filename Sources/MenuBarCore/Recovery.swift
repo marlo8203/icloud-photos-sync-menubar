@@ -35,6 +35,12 @@ public func classifyFailure(_ lines: [String]) -> Failure {
     if has(["address already in use", "errno 48"]) {
         return Failure(kind: .portInUse, summary: "Port 8080 is used by another program", detail: detail)
     }
+    // Apple answers every sign-in with "service unavailable": too many failed attempts, or a block for a while.
+    // Trying again at once only makes it last longer.
+    if has(["temporary refusing"]), has(["authentication required"]) {
+        return Failure(kind: .authRequired, summary: "iCloud is refusing sign-ins for now, try again later",
+                       detail: detail)
+    }
     // icloudpd could not read the saved password (macOS asked for the keychain and nobody answered, or the
     // Python of icloudpd changed): linking the account again saves it for the current Python
     if has(["keychain access denied", "keyringlocked", "can't get password from keychain"]),

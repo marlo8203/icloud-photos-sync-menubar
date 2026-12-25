@@ -381,12 +381,19 @@ private func auditLogPath() -> String {
 private struct NotificationsPane: View {
     @AppStorage(Prefs.notifyOnInput) private var onInput = true
     @AppStorage(Prefs.notifyOnError) private var onError = true
+    @AppStorage(Prefs.autoSignIn) private var autoSignIn = true
 
     var body: some View {
         Form {
             Section("Notify me when") {
                 Toggle("A two-factor code or password is needed", isOn: $onInput)
                 Toggle("Syncing fails", isOn: $onError)
+            }
+            Section("When iCloud asks to sign in again") {
+                Toggle("Open the sign-in page by itself", isOn: $autoSignIn)
+                Text("Syncing is paused until you sign in. The menu bar shows “Sign in”, and “Sign in to iCloud…” "
+                     + "in the menu starts it at any time. If this is off, only the notification and the menu ask.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

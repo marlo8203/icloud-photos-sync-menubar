@@ -20,6 +20,8 @@ final class AppModel: ObservableObject {
         case recovering
         /// automatic recovery did not help; details are in the log
         case error(String)
+        /// iCloud no longer accepts the saved sign-in: the sync is paused until the user signs in again
+        case needsSignIn(String)
     }
 
     @Published private(set) var state: State = .stopped
@@ -34,6 +36,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var pendingMirror: [TrashCandidate] = []
     @Published private(set) var mirrorStatus = ""
     @Published private(set) var exportStatus = ""
+    /// the sign-in (password and code in the browser) is shared by the menu, notifications and the settings
+    let account = AccountModel()
+    @Published var signingIn = false
 
     private var process: Process?
     private var stoppedByUser = false
@@ -69,11 +74,11 @@ final class AppModel: ObservableObject {
     private var problemCleared = true
     private var lastLogTriggerAt = Date.distantPast
     private var recoveryTask: Task<Void, Never>?
-    /// raised to ask the app to open the Settings window (the label view of the menu bar item reacts to it)
-    @Published var settingsRequest = 0
     /// when the last "sign in again" notification was shown: a banner can be missed, but hourly ones are noise
     private var lastSignInNoticeAt: Date?
     private let signInNoticeInterval: TimeInterval = 6 * 3600
+    /// the sign-in page opens by itself at most this often (each attempt is a sign-in request to Apple)
+    private var lastAutoSignInAt: Date?
     private let retryDelays: [UInt64] = [30, 120, 300, 900, 1800]
 
     // The Mac just woke up and the network is not there yet: the first attempts then fail at once and the
@@ -93,7 +98,7 @@ final class AppModel: ObservableObject {
             center.setNotificationCategories([
                 UNNotificationCategory(
                     identifier: "SIGN_IN",
-                    actions: [UNNotificationAction(identifier: "openSettings", title: "Open Settings", options: [.foreground])],
+                    actions: [UNNotificationAction(identifier: "signIn", title: "Sign in…", options: [.foreground])],
                     intentIdentifiers: [], options: []),
                 UNNotificationCategory(
                     identifier: "CONFIRM_DELETE",
@@ -142,6 +147,7 @@ final class AppModel: ObservableObject {
         case .syncing, .syncRequested: return "arrow.triangle.2.circlepath.icloud"
         case .needsMFA, .needsPassword, .recovering: return "exclamationmark.icloud"
         case .error: return "xmark.icloud"
+        case .needsSignIn: return "person.crop.circle.badge.exclamationmark"
         }
     }
 
@@ -162,14 +168,41 @@ final class AppModel: ObservableObject {
         case .needsPassword: return "Password needed"
         case .recovering: return "Problem, fixing it…"
         case .error: return "Sync problem"
+        case .needsSignIn: return "Sign in to iCloud"
         }
     }
 
     var hasProblem: Bool {
         switch state {
-        case .recovering, .error: return true
+        case .recovering, .error, .needsSignIn: return true
         default: return false
         }
+    }
+
+    var needsSignIn: Bool {
+        if case .needsSignIn = state { return true }
+        return false
+    }
+
+    /// why the sign-in is needed, for the menu
+    var signInReason: String {
+        if case .needsSignIn(let reason) = state {
+            return reason + ". Syncing is paused until you sign in."
+        }
+        return ""
+    }
+
+    /// Starts the sign-in: a page in the browser asks for the password and the two-factor code.
+    func signIn() {
+        guard !signingIn, !account.busy else { return }
+        Task { await account.link(self) }
+    }
+
+    /// The sign-in did not work: stay in "Sign in", with the reason (the sync is not started again, it would
+    /// only repeat the failed sign-in request to Apple).
+    func signInFailed(_ reason: String) {
+        recoveryTask?.cancel()
+        set(.needsSignIn(reason))
     }
 
     var needsInput: Bool { state == .needsMFA || state == .needsPassword }
@@ -316,6 +349,7 @@ final class AppModel: ObservableObject {
         process = nil
         let status = proc.terminationStatus
         let signalled = proc.terminationReason == .uncaughtSignal
+        if case .needsSignIn = state { return }  // stopped on purpose until the user signs in
         if stoppedByUser || status == 0 {
             set(.stopped)
         } else if signalled && [SIGTERM, SIGINT, SIGHUP, SIGKILL].contains(status) {
@@ -350,7 +384,7 @@ final class AppModel: ObservableObject {
             if status.state != "syncing", !finished, Date().timeIntervalSince(requested) < 90 { return }
         }
         switch state {
-        case .recovering, .error:
+        case .recovering, .error, .needsSignIn:
             // keep showing the problem until a pass has worked
             if !problemCleared, status.state == "waiting" || status.state == "idle" { return }
         default: break
@@ -456,18 +490,9 @@ final class AppModel: ObservableObject {
     /// Automatic recovery is exhausted (or pointless): show a short error and explain in a notification.
     private func giveUp(_ failure: Failure) {
         AppLog.write("giving up: \(failure.summary). See the lines above for details.")
-        if failure.kind == .authRequired { UserDefaults.standard.removeObject(forKey: Prefs.linkedAccount) }
+        if failure.kind == .authRequired { signInNeeded(failure); return }
         set(.error(failure.summary))
         guard UserDefaults.standard.bool(forKey: Prefs.notifyOnError) else { return }
-        if failure.kind == .authRequired {
-            // icloudpd keeps failing the same way every pass, so remind now and then and not every hour
-            if let last = lastSignInNoticeAt, Date().timeIntervalSince(last) < signInNoticeInterval { return }
-            lastSignInNoticeAt = Date()
-            notify("Sign in to iCloud again",
-                   failure.summary + ". Syncing is paused until you sign in: Settings, General, Account, “Link Account”.",
-                   category: "SIGN_IN")
-            return
-        }
         var body = failure.summary + "."
         switch failure.kind {
         case .authRequired: break
@@ -476,6 +501,33 @@ final class AppModel: ObservableObject {
         }
         if !failure.detail.isEmpty { body += "\n" + String(failure.detail.suffix(160)) }
         notify("iCloud sync problem", body)
+    }
+
+    /// iCloud does not accept the saved sign-in. icloudpd would repeat the failing request every interval, which
+    /// only makes Apple refuse longer, so it is stopped. The icon and the menu say "Sign in", a notification
+    /// asks, and (unless switched off) the sign-in page opens by itself, at most every few hours.
+    private func signInNeeded(_ failure: Failure) {
+        UserDefaults.standard.removeObject(forKey: Prefs.linkedAccount)
+        recoveryTask?.cancel()
+        retries = 0
+        set(.needsSignIn(failure.summary))
+        if isRunning {
+            stoppedByUser = true
+            process?.terminate()
+        }
+        let d = UserDefaults.standard
+        if d.bool(forKey: Prefs.notifyOnError),
+           lastSignInNoticeAt.map({ Date().timeIntervalSince($0) >= signInNoticeInterval }) ?? true {
+            lastSignInNoticeAt = Date()
+            notify("Sign in to iCloud again",
+                   failure.summary + ". Syncing is paused. Click to sign in.", category: "SIGN_IN")
+        }
+        if d.bool(forKey: Prefs.autoSignIn), !signingIn,
+           lastAutoSignInAt.map({ Date().timeIntervalSince($0) >= signInNoticeInterval }) ?? true {
+            lastAutoSignInAt = Date()
+            AppLog.write("asking for a new sign-in")
+            signIn()
+        }
     }
 
     /// Stops an icloudpd that is not ours and holds the web UI port (a leftover from an earlier run).
@@ -604,7 +656,7 @@ final class AppModel: ObservableObject {
         let d = UserDefaults.standard
         let wantICloud = d.bool(forKey: Prefs.autoDeleteICloud)
         let wantDisk = d.bool(forKey: Prefs.autoDeleteDisk)
-        guard wantICloud || wantDisk, !autoDeleting else { return }
+        guard wantICloud || wantDisk, !autoDeleting, !needsSignIn else { return }
         autoDeleting = true
         defer { autoDeleting = false }
 
@@ -655,9 +707,7 @@ final class AppModel: ObservableObject {
         case "skipDelete": AppLog.write("deletion skipped by the user")
         case "confirmMirror": runSerialized { await self.confirmPendingMirror() }
         case "skipMirror": AppLog.write("deleting what was deleted in iCloud skipped by the user")
-        case "openSettings":
-            settingsRequest += 1
-            NSApp.activate(ignoringOtherApps: true)
+        case "signIn": signIn()
         default: break
         }
     }
@@ -744,7 +794,8 @@ final class AppModel: ObservableObject {
     /// depending on the two switches in Settings. Above the limit it asks first.
     private func mirrorPass() async {
         let d = UserDefaults.standard
-        guard d.bool(forKey: Prefs.mirrorDisk) || d.bool(forKey: Prefs.mirrorPhotos), !mirroring else { return }
+        guard d.bool(forKey: Prefs.mirrorDisk) || d.bool(forKey: Prefs.mirrorPhotos), !mirroring,
+              !needsSignIn else { return }
         mirroring = true
         defer { mirroring = false }
 
@@ -1014,9 +1065,9 @@ final class AppModel: ObservableObject {
         let old = state
         state = new
         switch new {
-        case .recovering, .error:
+        case .recovering, .error, .needsSignIn:
             switch old {
-            case .recovering, .error: break
+            case .recovering, .error, .needsSignIn: break
             default: problemCleared = false
             }
         default: break

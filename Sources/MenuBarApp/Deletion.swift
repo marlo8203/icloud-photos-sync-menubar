@@ -72,10 +72,10 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        // a click on the banner itself opens the Settings window when the notification asks to sign in again
+        // a click on the banner itself starts the sign-in when the notification asks to sign in again
         let clicked = response.actionIdentifier == UNNotificationDefaultActionIdentifier
         onAction?(clicked && response.notification.request.content.categoryIdentifier == "SIGN_IN"
-            ? "openSettings" : response.actionIdentifier)
+            ? "signIn" : response.actionIdentifier)
         completionHandler()
     }
 
