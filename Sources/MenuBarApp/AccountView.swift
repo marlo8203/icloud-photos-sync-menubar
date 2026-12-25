@@ -134,6 +134,8 @@ private struct AccountSectionContent: View {
                     ProgressView().controlSize(.small)
                     Button("Cancel") { account.cancel() }
                 } else if isLinked {
+                    // a separate sign-in, also when the account looks linked: it asks Apple for a new code
+                    Button("Sign in again") { app.signIn() }
                     Button("Unlink") { account.confirmingUnlink = true }
                 } else {
                     Button("Link Account") { Task { await account.link(app) } }
