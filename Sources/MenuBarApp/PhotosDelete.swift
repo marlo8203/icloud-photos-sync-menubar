@@ -50,8 +50,9 @@ enum PhotosDelete {
     }
 
     /// Photos whose original file name is `name` and whose date is close to `unix`.
-    private static func assetsNamed(_ name: String, around unix: TimeInterval) -> [PHAsset] {
+    static func assetsNamed(_ name: String, around unix: TimeInterval) -> [PHAsset] {
         let options = PHFetchOptions()
+        options.includeHiddenAssets = true  // a photo hidden in Photos can be deleted or unhidden too
         options.predicate = NSPredicate(
             format: "creationDate >= %@ AND creationDate <= %@",
             Date(timeIntervalSince1970: unix - dateTolerance) as NSDate,

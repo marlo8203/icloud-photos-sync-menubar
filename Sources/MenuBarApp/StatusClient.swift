@@ -32,6 +32,8 @@ struct ActivityFile: Codable, Identifiable, Hashable {
         case deletedICloud
         case deletedPhotos
         case trashedDisk
+        case hiddenPhotos
+        case unhiddenPhotos
         case savedFromPhotos
     }
 

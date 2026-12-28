@@ -103,7 +103,7 @@ struct PanelView: View {
                             icon: "exclamationmark.triangle") { show("review") }
             }
             if !model.pendingMirror.isEmpty {
-                PanelButton(title: "\(model.pendingMirror.filter { !isSidecar($0.path) }.count) iCloud deletions wait…",
+                PanelButton(title: "\(model.pendingMirror.photoCount) iCloud changes wait…",
                             icon: "exclamationmark.triangle") { model.confirmMirrorInteractively() }
             }
             if model.needsInput {

@@ -44,6 +44,8 @@ enum Prefs {
     static let confirmThreshold = "confirmThreshold"
     static let mirrorDisk = "mirrorDiskFromICloud"
     static let mirrorPhotos = "mirrorPhotosFromICloud"
+    /// hide in Photos what is hidden in iCloud (and unhide it again)
+    static let mirrorHidden = "mirrorHiddenFromICloud"
     static let exportNewToDisk = "exportNewToDisk"
     /// the Apple ID that was signed in successfully (no default)
     static let linkedAccount = "linkedAccount"
@@ -90,7 +92,7 @@ enum Prefs {
             autoImportToPhotos: false,
             autoDeleteICloud: false, autoDeleteDisk: false,
             confirmLargeDeletes: true, confirmThreshold: 20,
-            mirrorDisk: false, mirrorPhotos: false, exportNewToDisk: false,
+            mirrorDisk: false, mirrorPhotos: false, mirrorHidden: false, exportNewToDisk: false,
         ])
     }
 

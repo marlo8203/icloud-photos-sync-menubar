@@ -1,0 +1,121 @@
+import Foundation
+
+/// One photo of the iCloud lists "Recently Deleted" or "Hidden", as `helper/icloud_lists.py` reports it.
+public struct ICloudAsset: Codable, Hashable {
+    public let id: String
+    /// The first 7 characters of base64 of the id: icloudpd's file match policy `name-id7` ends the file name with them.
+    public let id7: String
+    public let name: String
+    public let size: Int64
+    /// When the photo was taken (Unix time), 0 when iCloud did not say.
+    public let date: Int64
+
+    public init(id: String, id7: String, name: String, size: Int64, date: Int64) {
+        self.id = id; self.id7 = id7; self.name = name; self.size = size; self.date = date
+    }
+}
+
+/// The answer of the helper. `ok == false` means nothing is known and nothing may be changed.
+public struct ICloudListing: Codable {
+    public var version: Int?
+    public var ok: Bool
+    public var complete: Bool?
+    public var error: String?
+    public var message: String?
+    public var deleted: [ICloudAsset]?
+    public var hidden: [ICloudAsset]?
+
+    public init(ok: Bool, complete: Bool? = nil, error: String? = nil, message: String? = nil,
+                deleted: [ICloudAsset]? = nil, hidden: [ICloudAsset]? = nil) {
+        self.ok = ok; self.complete = complete; self.error = error; self.message = message
+        self.deleted = deleted; self.hidden = hidden
+    }
+
+    /// A listing may only be acted on when the helper says it read the lists to their end.
+    public var isUsable: Bool { ok && complete == true }
+}
+
+/// Reads what the helper printed. Anything that is not a clean listing becomes `ok == false`, so a garbled
+/// answer can never be taken for "nothing is deleted" (or worse, "nothing is hidden any more").
+public func parseICloudListing(_ output: String) -> ICloudListing {
+    // the helper prints one JSON line; anything else in the output (warnings) is ignored
+    for line in output.split(whereSeparator: \.isNewline).reversed() where line.hasPrefix("{") {
+        if let data = line.data(using: .utf8), let listing = try? JSONDecoder().decode(ICloudListing.self, from: data) {
+            return listing
+        }
+    }
+    return ICloudListing(ok: false, error: "other", message: "Unreadable answer: \(output.suffix(200))")
+}
+
+/// A file in the download folder.
+public struct LocalFile: Hashable {
+    public let path: String
+    public let name: String
+    public let size: Int64
+    public let modified: Int64
+    public init(path: String, name: String, size: Int64, modified: Int64) {
+        self.path = path; self.name = name; self.size = size; self.modified = modified
+    }
+}
+
+/// The files of the download folder, looked up by the end of their name (`name-id7`) or by name and size.
+public struct LocalFileIndex {
+    private var byID7: [String: [LocalFile]] = [:]
+    private var byNameSize: [String: [LocalFile]] = [:]
+    private var byName: [String: [LocalFile]] = [:]
+
+    public init(files: [LocalFile]) {
+        for file in files {
+            let stem = file.name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? file.name
+            // IMG_0001_abcdefg.HEIC and IMG_0001_abcdefg_HEVC.MOV: a part of exactly 7 characters is an id7
+            for part in stem.split(separator: "_").dropFirst() where part.count == 7 {
+                byID7[String(part), default: []].append(file)
+            }
+            byNameSize["\(file.name.uppercased())|\(file.size)", default: []].append(file)
+            byName[file.name.uppercased(), default: []].append(file)
+        }
+    }
+
+    /// Reads the folder (all sub folders; hidden files are skipped).
+    public init(directory: String) {
+        var files: [LocalFile] = []
+        let url = URL(fileURLWithPath: directory, isDirectory: true)
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        if let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys,
+                                                       options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+            for case let item as URL in walker {
+                guard let values = try? item.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
+                files.append(LocalFile(path: item.path, name: item.lastPathComponent,
+                                       size: Int64(values.fileSize ?? 0),
+                                       modified: Int64(values.contentModificationDate?.timeIntervalSince1970 ?? 0)))
+            }
+        }
+        self.init(files: files)
+    }
+
+    /// The files (photo and sidecars) that belong to `asset`.
+    /// - `useID7`: the download folder was made with `--file-match-policy name-id7`: the file name carries the id.
+    ///   Otherwise the photo is found by its name and size (`IMG_1.HEIC` or `IMG_1-<size>.HEIC`).
+    public func files(for asset: ICloudAsset, useID7: Bool) -> [LocalFile] {
+        if useID7 { return byID7[asset.id7] ?? [] }
+        guard !asset.name.isEmpty else { return [] }
+        let cleaned = cleanedFileName(asset.name)
+        var found = byNameSize["\(cleaned.uppercased())|\(asset.size)"] ?? []
+        let ext = (cleaned as NSString).pathExtension
+        let stem = (cleaned as NSString).deletingPathExtension
+        let withSize = ext.isEmpty ? "\(stem)-\(asset.size)" : "\(stem)-\(asset.size).\(ext)"
+        found += byNameSize["\(withSize.uppercased())|\(asset.size)"] ?? []
+        // sidecars (.xmp) of those photos
+        for file in found where !isSidecar(file.path) {
+            found += byName[file.name.uppercased() + ".XMP"] ?? []
+        }
+        return Array(Set(found)).sorted { $0.path < $1.path }
+    }
+}
+
+/// icloudpd replaces characters that a file name cannot have with "_".
+func cleanedFileName(_ name: String) -> String {
+    var result = name
+    for character in "<>:\"/\\|?*\0" { result = result.replacingOccurrences(of: String(character), with: "_") }
+    return result
+}

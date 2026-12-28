@@ -42,6 +42,10 @@ if [ ! -d "$ICLOUDPD_SRC/icloudpd" ]; then
     echo "icloudpd sources not found in $ICLOUDPD_SRC; see the README (Install)" >&2
     exit 1
 fi
+# the read-only helper that lists iCloud's "Recently Deleted" and "Hidden" (runs with the Python of icloudpd)
+mkdir -p "$APP/Contents/Resources/helper"
+cp helper/icloud_lists.py "$APP/Contents/Resources/helper/icloud_lists.py"
+
 mkdir -p "$APP/Contents/Resources/icloudpd-src"
 rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.egg-info' "$ICLOUDPD_SRC/" "$APP/Contents/Resources/icloudpd-src/"
 

@@ -280,6 +280,7 @@ private struct PhotosPane: View {
     @AppStorage(Prefs.confirmThreshold) private var threshold = 20
     @AppStorage(Prefs.mirrorDisk) private var mirrorDisk = false
     @AppStorage(Prefs.mirrorPhotos) private var mirrorPhotos = false
+    @AppStorage(Prefs.mirrorHidden) private var mirrorHidden = false
     @AppStorage(Prefs.photosLibrary) private var photosLibrary = ""
     @AppStorage(Prefs.minAgeDays) private var minAgeDays = 0.0
     @AppStorage(Prefs.exportNewToDisk) private var exportNew = false
@@ -328,6 +329,11 @@ private struct PhotosPane: View {
                 if !app.mirrorStatus.isEmpty {
                     Text(app.mirrorStatus).font(.callout).foregroundStyle(.secondary)
                 }
+            }
+            Section("When you hide photos in iCloud") {
+                Toggle("Hide them in Photos too (and unhide them when you unhide them)", isOn: $mirrorHidden)
+                Text("Off by default. A photo you move to “Hidden” on the iPhone is hidden in Photos here, once it is downloaded. Nothing is deleted and the file stays on the disk. When you unhide it in iCloud, the app unhides it again, but only photos it hid itself, and only after iCloud confirmed it twice in a row.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Safety") {
                 Toggle("Ask for confirmation when many photos are deleted at once (both directions)", isOn: $confirmLarge)

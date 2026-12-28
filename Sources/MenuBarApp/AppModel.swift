@@ -33,7 +33,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var pendingDeletion: [TrashCandidate] = []
     @Published private(set) var deletionStatus = ""
     /// photos deleted in iCloud whose files / Photos copies wait for the user's confirmation
-    @Published private(set) var pendingMirror: [TrashCandidate] = []
+    @Published private(set) var pendingMirror = MirrorPlan()
     @Published private(set) var mirrorStatus = ""
     @Published private(set) var exportStatus = ""
     /// the sign-in (password and code in the browser) is shared by the menu, notifications and the settings
@@ -55,6 +55,8 @@ final class AppModel: ObservableObject {
     private var mirroring = false
     private var lastMirrorSignature = ""
     private var mirroredPaths: Set<String> = AppModel.loadMirrored()
+    private var mirrorBookkeeping = AppModel.loadBookkeeping()
+    private var mirrorProblem = false
     private var lastPendingSignature = ""
     private var deletedFromICloud: Set<String> = AppModel.loadDeletedFromICloud()
     private let notificationDelegate = NotificationDelegate()
@@ -720,7 +722,7 @@ final class AppModel: ObservableObject {
         case "confirmDelete": runSerialized { await self.confirmPendingDeletion() }
         case "skipDelete": AppLog.write("deletion skipped by the user")
         case "confirmMirror": runSerialized { await self.confirmPendingMirror() }
-        case "skipMirror": AppLog.write("deleting what was deleted in iCloud skipped by the user")
+        case "skipMirror": AppLog.write("mirroring what changed in iCloud skipped by the user")
         case "signIn": signIn()
         default: break
         }
@@ -789,7 +791,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - What was deleted in iCloud: remove it from the disk and from Photos
+    // MARK: - What was deleted or hidden in iCloud: remove / hide it on the disk and in Photos
 
     private static func loadMirrored() -> Set<String> {
         guard let data = try? Data(contentsOf: supportFile("mirrored-from-icloud.json")),
@@ -803,30 +805,62 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Runs after every sync pass. Photos you deleted in iCloud (they are in its "Recently Deleted") are
-    /// removed from the disk (moved to the Trash) and/or from Photos (macOS asks you to confirm that),
-    /// depending on the two switches in Settings. Above the limit it asks first.
+    private static func loadBookkeeping() -> MirrorBookkeeping {
+        guard let data = try? Data(contentsOf: supportFile("mirrored-hidden.json")),
+              let book = try? JSONDecoder().decode(MirrorBookkeeping.self, from: data) else { return MirrorBookkeeping() }
+        return book
+    }
+
+    private func saveBookkeeping() {
+        if let data = try? JSONEncoder().encode(mirrorBookkeeping) {
+            try? data.write(to: AppModel.supportFile("mirrored-hidden.json"))
+        }
+    }
+
+    /// Runs after every sync pass, and asks iCloud (through the read-only helper, once) what is in "Recently Deleted"
+    /// and "Hidden". Photos you deleted in iCloud are removed from the disk (moved to the Trash) and/or from Photos
+    /// (macOS asks you to confirm that); photos you hid in iCloud are hidden in Photos (the file stays) and unhidden
+    /// again when you unhide them. Depending on the switches in Settings. Above the limit it asks first.
     private func mirrorPass() async {
         let d = UserDefaults.standard
-        guard d.bool(forKey: Prefs.mirrorDisk) || d.bool(forKey: Prefs.mirrorPhotos), !mirroring,
-              !needsSignIn else { return }
+        let wantDeleted = d.bool(forKey: Prefs.mirrorDisk) || d.bool(forKey: Prefs.mirrorPhotos)
+        let wantHidden = d.bool(forKey: Prefs.mirrorHidden)
+        guard wantDeleted || wantHidden, !mirroring, !needsSignIn else { return }
         mirroring = true
         defer { mirroring = false }
 
-        let found = await Deletion.findDeletedInICloud()
-        guard found.ok else {
-            AppLog.write("problem: checking what was deleted in iCloud failed. \(found.output.suffix(300))")
+        // both lists every time: a photo that is hidden and deleted is a deletion
+        let answer = await ICloudLists.fetch(wantDeleted: true, wantHidden: true)
+        guard answer.listing.isUsable else {
+            if answer.needsSignIn {
+                AppLog.write("checking what was deleted or hidden in iCloud needs a new sign-in")
+            } else {
+                AppLog.write("problem: checking what was deleted or hidden in iCloud failed. \(answer.text.suffix(300))")
+            }
+            if answer.listing.error != "backoff" {
+                mirrorProblem = true
+                mirrorStatus = answer.needsSignIn ? "Sign in to iCloud again to check deletions."
+                    : "Checking iCloud failed, see the log."
+            }
             return
         }
-        mirroredPaths.formIntersection(found.items.map(\.path))  // forget files that are gone
-        let work = found.items.filter { !mirroredPaths.contains($0.path) }
-        let photoCount = work.filter { !isSidecar($0.path) }.count
-        guard photoCount > 0 else { pendingMirror = []; return }
+        let directory = d.string(forKey: Prefs.directory) ?? ""
+        let index = await Task.detached { LocalFileIndex(directory: directory) }.value
+        let useID7 = (d.string(forKey: Prefs.fileMatchPolicy) ?? "") == "name-id7"
+        let plan = makeMirrorPlan(
+            listing: answer.listing, files: index, useID7: useID7, alreadyMirrored: mirroredPaths,
+            bookkeeping: mirrorBookkeeping, mirrorDeleted: d.bool(forKey: Prefs.mirrorDisk) || d.bool(forKey: Prefs.mirrorPhotos),
+            mirrorHidden: wantHidden)
+        if mirrorProblem { mirrorStatus = ""; mirrorProblem = false }
+        mirroredPaths.formIntersection(plan.deletedPaths)  // forget files that are gone
+        mirrorBookkeeping = plan.bookkeeping
+        saveBookkeeping()
+        guard !plan.isEmpty else { pendingMirror = MirrorPlan(); return }
 
-        if d.bool(forKey: Prefs.confirmLargeDeletes), photoCount > d.integer(forKey: Prefs.confirmThreshold) {
-            askToConfirmMirror(work, photoCount: photoCount)
+        if d.bool(forKey: Prefs.confirmLargeDeletes), plan.photoCount > d.integer(forKey: Prefs.confirmThreshold) {
+            askToConfirmMirror(plan)
         } else {
-            await performMirror(work)
+            await performMirror(plan)
         }
     }
 
@@ -838,46 +872,80 @@ final class AppModel: ObservableObject {
         return targets.joined(separator: " and ")
     }
 
-    private func askToConfirmMirror(_ items: [TrashCandidate], photoCount: Int) {
-        pendingMirror = items
-        let signature = items.map(\.path).sorted().joined(separator: ",")
+    private func describe(_ plan: MirrorPlan) -> String {
+        var parts: [String] = []
+        if !plan.deletionPhotos.isEmpty { parts.append("\(plan.deletionPhotos.count) deleted (removed from \(mirrorTargets()))") }
+        if !plan.hides.isEmpty { parts.append("\(plan.hides.count) hidden (hidden in Photos)") }
+        if !plan.unhides.isEmpty { parts.append("\(plan.unhides.count) unhidden (unhidden in Photos)") }
+        return parts.joined(separator: ", ")
+    }
+
+    private func askToConfirmMirror(_ plan: MirrorPlan) {
+        pendingMirror = plan
+        let signature = (plan.deletions.map(\.path) + plan.hides.map(\.id7) + plan.unhides.map { "u" + $0.id7 }).sorted()
+            .joined(separator: ",")
         guard signature != lastMirrorSignature else { return }  // already asked about exactly these
         lastMirrorSignature = signature
-        AppLog.write("waiting for confirmation: \(photoCount) photo(s) deleted in iCloud")
+        AppLog.write("waiting for confirmation: \(describe(plan)) in iCloud")
         notify(
-            "Remove \(photoCount) photos?",
-            "\(photoCount) photos were deleted in iCloud. They would be removed from \(mirrorTargets()). "
-                + "That is more than your limit of \(UserDefaults.standard.integer(forKey: Prefs.confirmThreshold)), so please confirm.",
+            "Mirror \(plan.photoCount) iCloud changes?",
+            "In iCloud: \(describe(plan)). That is more than your limit of "
+                + "\(UserDefaults.standard.integer(forKey: Prefs.confirmThreshold)), so please confirm.",
             category: "CONFIRM_MIRROR")
     }
 
     /// The panel row: a dialog instead of the notification buttons.
     func confirmMirrorInteractively() {
-        let count = pendingMirror.filter { !isSidecar($0.path) }.count
         let alert = NSAlert()
-        alert.messageText = "Remove \(count) photos?"
-        alert.informativeText = "These photos were deleted in iCloud. They will be removed from \(mirrorTargets()). "
-            + "Photos asks for its own confirmation, and deleted photos stay in Recently Deleted there."
-        alert.addButton(withTitle: "Remove")
+        alert.messageText = "Mirror \(pendingMirror.photoCount) iCloud changes?"
+        alert.informativeText = "In iCloud: \(describe(pendingMirror)). "
+            + "Photos asks for its own confirmation before deleting, and deleted photos stay in Recently Deleted there."
+        alert.addButton(withTitle: "Mirror")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn { runSerialized { await self.confirmPendingMirror() } }
     }
 
-    /// The user agreed: look again, because iCloud may have changed, and act on what is still deleted.
+    /// The user agreed. iCloud is not asked again (that would break the "once per pass" rule of the helper), so the
+    /// plan of the last look is used; one that is older than two hours is dropped and made again by the next pass.
     private func confirmPendingMirror() async {
         guard !mirroring else { return }
         mirroring = true
         defer { mirroring = false }
-        let wanted = Set(pendingMirror.map(\.path))
-        let found = await Deletion.findDeletedInICloud()
-        guard found.ok else { return }
-        await performMirror(found.items.filter { wanted.contains($0.path) })
+        var plan = pendingMirror
+        guard Date().timeIntervalSince(plan.generated) < 2 * 3600 else {
+            AppLog.write("the iCloud changes waiting for confirmation are out of date; they will be checked again")
+            pendingMirror = MirrorPlan()
+            lastMirrorSignature = ""
+            return
+        }
+        plan.deletions = plan.deletions.filter { FileManager.default.fileExists(atPath: $0.path) }
+        await performMirror(plan)
     }
 
-    private func performMirror(_ items: [TrashCandidate]) async {
+    private func performMirror(_ plan: MirrorPlan) async {
         let d = UserDefaults.standard
         var summary: [String] = []
+        defer {
+            if !summary.isEmpty {
+                mirrorStatus = summary.joined(separator: ", ") + " at " + Date().formatted(date: .omitted, time: .shortened)
+            }
+        }
+        let deleted = await performDeletions(plan.deletions, summary: &summary)
+        if !deleted { return }  // not allowed or failed: the other parts wait for the next pass as well
+
+        if d.bool(forKey: Prefs.mirrorHidden) {
+            if !plan.hides.isEmpty { await performHide(true, plan.hides, summary: &summary) }
+            if !plan.unhides.isEmpty { await performHide(false, plan.unhides, summary: &summary) }
+        }
+        pendingMirror = MirrorPlan()
+        lastMirrorSignature = ""
+    }
+
+    /// Returns false when the rest of the pass should not go on.
+    private func performDeletions(_ items: [TrashCandidate], summary: inout [String]) async -> Bool {
+        let d = UserDefaults.standard
+        guard !items.isEmpty else { return true }
 
         if d.bool(forKey: Prefs.mirrorPhotos) {
             mirrorStatus = "Removing from Photos…"
@@ -898,11 +966,11 @@ final class AppModel: ObservableObject {
                 mirrorStatus = "Not allowed to delete from Photos."
                 mirroredPaths.formUnion(items.map(\.path))  // do not ask again every hour
                 saveMirrored()
-                return
+                return false
             case .failed(let message):
                 AppLog.write("problem: deleting from Photos failed. \(message)")
                 mirrorStatus = "Deleting from Photos failed, see the log."
-                return  // not marked as done: tried again next time
+                return false  // not marked as done: tried again next time
             }
         }
         if d.bool(forKey: Prefs.mirrorDisk) {
@@ -913,10 +981,33 @@ final class AppModel: ObservableObject {
         }
         mirroredPaths.formUnion(items.map(\.path))
         saveMirrored()
-        pendingMirror = []
-        lastMirrorSignature = ""
-        if !summary.isEmpty {
-            mirrorStatus = summary.joined(separator: ", ") + " at " + Date().formatted(date: .omitted, time: .shortened)
+        return true
+    }
+
+    /// Hides (or unhides) the photos in Photos. A photo that is not in Photos is tried again next time when hiding;
+    /// when unhiding, there is nothing left to unhide, so it is forgotten.
+    private func performHide(_ hidden: Bool, _ entries: [(id7: String, item: TrashCandidate)], summary: inout [String]) async {
+        let verb = hidden ? "hide" : "unhide"
+        appendAudit(mode: hidden ? "HIDE" : "UNHIDE", items: entries.map(\.item))
+        switch await PhotosHide.setHidden(hidden, entries.map(\.item)) {
+        case .changed(let count, let notInPhotos, let items):
+            AppLog.write("\(verb) in Photos: \(count) changed, \(notInPhotos) were not in Photos")
+            let paths = Set(items.map(\.path))
+            let done = entries.filter { paths.contains($0.item.path) }
+            if hidden {
+                mirrorBookkeeping.markHidden(done)
+            } else {
+                mirrorBookkeeping.markUnhidden(entries.map(\.id7))
+            }
+            saveBookkeeping()
+            recordEvents(hidden ? .hiddenPhotos : .unhiddenPhotos, items)
+            if count > 0 { summary.append("\(count) \(hidden ? "hidden" : "unhidden") in Photos") }
+        case .denied:
+            AppLog.write("problem: Photos Sync is not allowed to change the Photos library")
+            mirrorStatus = "Not allowed to change Photos."
+        case .failed(let message):
+            AppLog.write("problem: \(verb) in Photos failed. \(message)")
+            mirrorStatus = "Changing Photos failed, see the log."
         }
     }
 
