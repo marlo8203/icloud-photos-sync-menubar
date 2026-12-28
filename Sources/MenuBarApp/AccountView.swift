@@ -28,10 +28,15 @@ final class AccountModel: ObservableObject {
         let signInWasNeeded = app.needsSignIn
         if wasRunning { await app.stopWatchingAndWait() }
 
-        Task {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if busy { NSWorkspace.shared.open(webUIURL) }
+        // icloudpd waits for the password and the code in its web UI; the app asks for them in a window
+        let user = username
+        let input = Task { @MainActor [weak self, app] in
+            while let self, !Task.isCancelled, self.busy {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if let status = await StatusClient.fetch() { app.prompter.check(status, user: user) }
+            }
         }
+        defer { input.cancel() }
         let args = Launcher.commonArgs() + [
             "--auth-only", "--password-provider", "keyring", "--password-provider", "webui",
             "--mfa-provider", "webui", "--webui-host", "127.0.0.1",

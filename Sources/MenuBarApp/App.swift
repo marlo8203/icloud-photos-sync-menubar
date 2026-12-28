@@ -108,7 +108,7 @@ struct PanelView: View {
             }
             if model.needsInput {
                 PanelButton(title: model.state == .needsMFA ? "Enter code…" : "Enter password…",
-                            icon: "key") { model.openWebUI() }
+                            icon: "key") { model.enterInput() }
             }
             PanelButton(title: "Sync now", icon: "arrow.clockwise", disabled: !model.isRunning) { model.syncNow() }
             if model.isRunning {

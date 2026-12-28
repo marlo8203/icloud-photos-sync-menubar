@@ -62,6 +62,34 @@ enum StatusClient {
         return try? JSONDecoder().decode(ActivityResponse.self, from: data)
     }
 
+    /// Sends what the user typed to icloudpd's web UI, the same request as the form of its page.
+    /// Returns the HTTP status and the text of the answer (nil without an answer).
+    static func postForm(_ path: String, _ fields: [String: String]) async -> (status: Int, body: String)? {
+        var request = URLRequest(url: webUIURL.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        request.httpBody = fields.map { key, value in
+            key + "=" + (value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")
+        }.joined(separator: "&").data(using: .utf8)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse else { return nil }
+        return (http.statusCode, String(decoding: data, as: UTF8.self))
+    }
+
+    /// Asks Apple for a new two-factor code (needs an icloudpd with the "Send a new code" button).
+    /// Returns what to tell the user.
+    static func requestNewCode() async -> String {
+        guard let answer = await postForm("code/resend", [:]), answer.status == 200 else {
+            return "A new code could not be requested. Try again in a minute."
+        }
+        // the answer is a one-line HTML fragment: <span>message</span>
+        return answer.body.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Ends the waiting period and starts the next sync run immediately.
     static func resume() async {
         var request = URLRequest(url: webUIURL.appendingPathComponent("resume"))

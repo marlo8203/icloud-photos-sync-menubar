@@ -38,6 +38,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var exportStatus = ""
     /// the sign-in (password and code in the browser) is shared by the menu, notifications and the settings
     let account = AccountModel()
+    /// windows for the code and the password, so nobody has to open icloudpd's web page
+    let prompter = InputPrompter()
     @Published var signingIn = false
 
     private var process: Process?
@@ -334,6 +336,16 @@ final class AppModel: ObservableObject {
 
     func openWebUI() { NSWorkspace.shared.open(webUIURL) }
 
+    /// "Enter code…" / "Enter password…" of the menu: the window again (the web page is the fallback)
+    func enterInput() {
+        prompter.askAgain()
+        Task {
+            guard let status = await StatusClient.fetch() else { openWebUI(); return }
+            prompter.check(status, user: (UserDefaults.standard.string(forKey: Prefs.username) ?? "")
+                .trimmingCharacters(in: .whitespaces))
+        }
+    }
+
     func openPhotosApp() {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Photos") else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
@@ -373,6 +385,8 @@ final class AppModel: ObservableObject {
         settingsMayHaveChanged()  // also catches changes made outside the app, which send no notification
         checkLogForFailure()
         guard let status = await StatusClient.fetch() else { return }  // web server not up yet
+        prompter.check(status, user: (UserDefaults.standard.string(forKey: Prefs.username) ?? "")
+            .trimmingCharacters(in: .whitespaces))
         if let total = status.downloadedTotal, total != lastDownloadedTotal {
             lastDownloadedTotal = total
             if let response = await StatusClient.fetchActivity() { merge(response.files) }
@@ -1088,9 +1102,9 @@ final class AppModel: ObservableObject {
                 UserDefaults.standard.set(user, forKey: Prefs.linkedAccount)
             }
         case .needsMFA where old != .needsMFA && UserDefaults.standard.bool(forKey: Prefs.notifyOnInput):
-            notify("iCloud needs a code", "Open the menu and choose “Enter code…”.")
+            notify("iCloud needs a code", "A window asks for it. If you closed it, open the menu and choose “Enter code…”.")
         case .needsPassword where old != .needsPassword && UserDefaults.standard.bool(forKey: Prefs.notifyOnInput):
-            notify("iCloud needs a password", "Open the menu and choose “Enter password…”.")
+            notify("iCloud needs a password", "A window asks for it. If you closed it, open the menu and choose “Enter password…”.")
         default: break
         }
     }
