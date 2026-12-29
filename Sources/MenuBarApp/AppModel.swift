@@ -66,6 +66,7 @@ final class AppModel: ObservableObject {
     private var libraryOffered = ""
     private var goneState = AppModel.loadGoneState()
     private var goneOffered = ""
+    private var unobservedListing: ICloudListing?
     private var lastPendingSignature = ""
     private var deletedFromICloud: Set<String> = AppModel.loadDeletedFromICloud()
     private let notificationDelegate = NotificationDelegate()
@@ -709,6 +710,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The newest list of iCloud for the classification: the saved one if it is younger than two hours, otherwise
+    /// this pass's own run (the helper's cool-down applies). nil when there is none: the caller waits.
+    private func deleteSnapshot() async -> ICloudListing? {
+        if let saved = ICloudLists.loadListing(), saved.isUsable, let generated = saved.generated,
+           Date().timeIntervalSince1970 - generated < savedListingMaxAge { return saved }
+        let answer = await ICloudLists.fetch(wantDeleted: true, wantHidden: true)
+        guard answer.listing.isUsable else { return nil }
+        ICloudLists.saveListing(answer.listing)
+        unobservedListing = answer.listing  // the mirror pass of this sync takes it into account as a fresh run
+        return answer.listing
+    }
+
     private func askForConfirmation(_ items: [TrashCandidate]) {
         pendingDeletion = items
         let signature = items.map(\.id).sorted().joined(separator: ",")
@@ -755,9 +768,28 @@ final class AppModel: ObservableObject {
         let wantICloud = d.bool(forKey: Prefs.autoDeleteICloud)
         let wantDisk = d.bool(forKey: Prefs.autoDeleteDisk)
         var summary: [String] = []
+        var items = items
 
         if wantICloud {
-            let todo = items
+            // Ask the newest list of iCloud first: a photo that is not in the active library would make
+            // `--delete-list` read the whole library. Only photos that are there are sent.
+            let snapshot = await deleteSnapshot()
+            var send: [TrashCandidate] = []
+            var waiting = Set<String>()
+            for item in items {
+                switch classifyForICloudDelete(item, snapshot: snapshot, goneState: goneState) {
+                case .send: send.append(item)
+                case .alreadyDeleted: AppLog.write("info: \(item.name) is already in Recently Deleted in iCloud: nothing to ask iCloud")
+                case .hidden: AppLog.write("info: \(item.name) is hidden in iCloud: --delete-list cannot reach hidden photos, left as it is")
+                case .gone(let why): AppLog.write("info: \(item.name) is gone from iCloud (\(why)): nothing to ask iCloud")
+                case .noSnapshot:
+                    AppLog.write("info: \(item.name) waits: no usable list of iCloud yet, it will be looked at in the next pass")
+                    waiting.insert(item.id)
+                }
+            }
+            items = items.filter { !waiting.contains($0.id) }  // also not moved to the Trash: iCloud was not asked
+            guard !items.isEmpty else { return }
+            let todo = send
             if !todo.isEmpty {
                 deletionStatus = "Deleting \(todo.count) photo(s) from iCloud…"
                 let result = await Deletion.deleteFromICloud(todo, dryRun: false)
@@ -766,6 +798,11 @@ final class AppModel: ObservableObject {
                     deletionRetries = 0
                     recordEvents(.deletedICloud, todo)
                     summary.append("\(todo.count) deleted from iCloud")
+                } else if !deleteListShouldRetry(exitCode: result.exitCode, output: result.output) {
+                    // stopped by our own stop / unlink: not a failure of iCloud, the next pass decides again
+                    AppLog.write("info: the deletion from iCloud was interrupted (exit code \(result.exitCode)); not retried, the next pass looks again")
+                    deletionStatus = "Deleting from iCloud was interrupted."
+                    return
                 } else {
                     deletionRetries += 1
                     let willRetry = deletionRetries <= 3
@@ -840,7 +877,7 @@ final class AppModel: ObservableObject {
         defer { mirroring = false }
 
         // both lists every time: a photo that is hidden and deleted is a deletion
-        // the whole active library is only needed (and only read, once in 20 hours) for the "gone from iCloud" switch;
+        // the whole active library is only needed (and only read, once a week) for the "gone from iCloud" switch;
         // not for another library (--library), and only when files carry the id (name-id7)
         let goneUsable = wantGone && (d.string(forKey: Prefs.library) ?? "").trimmingCharacters(in: .whitespaces).isEmpty
             && (d.string(forKey: Prefs.fileMatchPolicy) ?? "") == "name-id7"
@@ -853,7 +890,8 @@ final class AppModel: ObservableObject {
             fresh = true
         case .saved(let age):
             AppLog.write("info: iCloud is not asked again yet (\(answer.text)); using the list from \(age) s ago")
-            fresh = false
+            // the list was made a moment ago by the deletion pass of this sync and not looked at for "gone" yet
+            fresh = unobservedListing?.generated != nil && unobservedListing?.generated == resolved.listing?.generated
         case .skipped(let message):
             AppLog.write("info: skipped, \(message)")  // normal, no problem state
             return
@@ -868,6 +906,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard let listing = resolved.listing else { return }
+        if fresh { unobservedListing = nil }
         let directory = d.string(forKey: Prefs.directory) ?? ""
         let index = await Task.detached { LocalFileIndex(directory: directory) }.value
         let useID7 = (d.string(forKey: Prefs.fileMatchPolicy) ?? "") == "name-id7"
@@ -906,14 +945,18 @@ final class AppModel: ObservableObject {
     /// apart is offered; the user confirms the list every time. Only fresh, complete runs count.
     private func gonePass(_ listing: ICloudListing, fresh: Bool, files: [LocalFile]) {
         if fresh {
-            if recordGoneRun(state: &goneState, listing: listing, files: files, now: Date().timeIntervalSince1970) {
-                saveGoneState()
+            let now = Date().timeIntervalSince1970
+            if recordGoneRun(state: &goneState, listing: listing, files: files, now: now) {
                 AppLog.write("info: looked for photos gone from iCloud (\(listing.activeCount ?? 0) photos in the library)")
             } else if let note = listing.activeNote {
                 AppLog.write("info: photos gone from iCloud: the library list is not trusted this time (\(note))")
             }
+            if !recordRecentGoneRun(state: &goneState, listing: listing, files: files, now: now), let note = listing.recentActiveNote {
+                AppLog.write("info: the window of the newest photos is not used this time (\(note))")
+            }
+            saveGoneState()
         }
-        pendingGone = goneCandidates(state: goneState, files: files)
+        pendingGone = allGoneCandidates(state: goneState, files: files)
         guard !pendingGone.isEmpty else { goneOffered = ""; return }
         let signature = pendingGone.map(\.id7).sorted().joined(separator: ",")
         guard signature != goneOffered else { return }

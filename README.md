@@ -285,16 +285,24 @@ library list); it never asks for permission to read Photos.
 
 A photo you delete **permanently** (from *Recently Deleted*, or *Delete All* there) is in no list of iCloud any more, so
 nothing above can see it. A fifth switch, **off** by default (*Offer to delete photos that are gone from iCloud
-entirely*), finds such photos by absence:
+entirely*), finds such photos by absence, in two ways:
 
-- Once a day (the helper refuses to do it more often: `--active`, its own 20-hour guard and back-off) the helper reads
+- **Recent photos, fast.** Every pass the helper also lists the newest 300 active photos (`--recent-active`, three
+  pages, same run and cool-down as *Recently Deleted* and *Hidden*). The window counts only when its dates are in
+  descending order and it is complete. A downloaded file (its date is the capture date) whose date lies strictly
+  inside the window (newer than its oldest photo plus one day) and whose id7 is in neither the window nor *Recently
+  Deleted* nor *Hidden* is absent; **two observations at least 45 minutes apart** make it a candidate, one where it is
+  present resets it. Reason shown: *deleted permanently on the iPhone (not in Recently Deleted)*.
+- **Older photos, slowly (safety net).**
+
+- Once a week (the helper refuses to do it more often: `--active`, its own 7-day guard and back-off) the helper reads
   the **whole active library** and returns the id7 of every photo, together with *Recently Deleted* and *Hidden* from the
   same run. The read is slow on purpose (pages one after the other, with pauses, no retries, saved session only).
 - The list is only used when the number of photos listed equals the number iCloud reports **before and after** reading.
   iCloud sometimes counts more than it lists (icloudpd issues #1523, #1562, #1572); then the helper says
   `active_complete: false`, gives no list and the run counts for nothing.
-- A downloaded file (`..._<id7>.<ext>`, the id7 starts with `Q`) is **absent** when its id7 is in none of the three
-  lists. It is offered only after it was absent in **two complete runs at least 20 hours apart**; one run where it is
+  A downloaded file (`..._<id7>.<ext>`, the id7 starts with `Q`) is **absent** when its id7 is in none of the three
+  lists. It is offered only after it was absent in **two complete full-library reads at least 20 hours apart (in practice a week)**; one run where it is
   present resets it, and a partial, failed or skipped run changes nothing. A run where more than half of the files
   (at least 10) are absent counts no absence at all, because that points to a wrong list. A collision between two
   id7 values can only make a photo look *present*, never gone.
@@ -306,6 +314,16 @@ entirely*), finds such photos by absence:
   macOS dialog the file stays. Audit lines `GONE-DELETE` in `deletions.log`; the observations are in
   `gone-observations.json`.
 - The app does not use `icloudpd --auto-delete` for this.
+
+### Deleting in Photos → deleting in iCloud without reading the whole library
+
+Before `icloudpd --delete-list` is called, every photo is classified with the newest list of iCloud (the saved
+`icloud-lists-last.json` if it is younger than two hours, otherwise this pass's own helper run): in *Recently Deleted*
+→ already deleted; *Hidden* → left alone (`--delete-list` cannot reach hidden photos); gone (absent from the window while
+its date is inside it, or two complete library reads) → nothing to ask; present in the window → sent. Each skipped photo
+gets one `info:` line with the reason. Without a usable list the photo waits for the next pass (its file is not moved to
+the Trash either). Without this, `--delete-list` reads the whole library to look for a photo that is not there. A run
+that ended with only `not_found`, or that was killed by our own stop or unlink (SIGTERM), is never retried.
 
 `swift run mirror-cli --listing docs/examples/gone-listing.json --directory docs/examples/files --gone-state
 docs/examples/gone-state.json` prints such a plan from saved files without touching anything.

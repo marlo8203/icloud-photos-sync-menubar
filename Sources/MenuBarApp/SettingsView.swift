@@ -345,7 +345,7 @@ private struct PhotosPane: View {
             }
             Section("Photos that vanished from iCloud") {
                 Toggle("Offer to delete photos that are gone from iCloud entirely", isOn: $mirrorGone)
-                Text("Off by default. Photos permanently deleted from “Recently Deleted” are in no list any more. Once a day the app reads the whole iCloud library (one slow, careful read, only when the count agrees with what iCloud reports). A downloaded photo that is in no list in two complete runs a day apart is offered in the review window, to delete from Photos and move its file to the Trash. Never automatic, whatever the safety limit is. Needs the file match policy name-id7 and the main library.")
+                Text("Off by default. Photos permanently deleted from “Recently Deleted” are in no list any more. Recent photos are checked against the newest 300 photos of iCloud on every pass: one that is in no list in two passes at least 45 minutes apart is offered. For older photos the app reads the whole iCloud library once a week (one slow, careful read, only when the count agrees with what iCloud reports) and offers a photo that is in no list in two such reads. The review window offers them to delete from Photos and move the file to the Trash. Never automatic, whatever the safety limit is. Needs the file match policy name-id7 and the main library.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Safety") {

@@ -38,7 +38,7 @@ final class ReviewModel: ObservableObject {
         working = true
         output = ""
         Task {
-            let (ok, text) = await Deletion.deleteFromICloud(items, dryRun: mode == .dryRun)
+            let (ok, text, _) = await Deletion.deleteFromICloud(items, dryRun: mode == .dryRun)
             var report = text
             if ok, mode != .dryRun { app.recordEvents(.deletedICloud, items) }
             if ok, mode == .iCloudAndDisk {

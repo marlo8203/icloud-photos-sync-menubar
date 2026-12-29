@@ -159,6 +159,58 @@ class ActiveTests(unittest.TestCase):
         self.assertEqual(len(pauses), 2)
 
 
+class DatedAsset(FakeAsset):
+    pass
+
+
+class FakeRecent(FakeAll):
+    def __init__(self, dates):
+        super().__init__([f"R{i}" for i in range(len(dates))])
+        self.dates = dates
+        self.yielded = 0
+
+    def __iter__(self):
+        for asset_id, ts in zip(self.ids, self.dates):
+            self.yielded += 1
+            yield FakeAsset(asset_id, ts=ts)
+
+
+class RecentTests(unittest.TestCase):
+    def test_window_of_n_newest_in_descending_order_is_usable(self):
+        album = FakeRecent([1000 - i for i in range(10)])
+        r = h.collect(FakePhotosAll(album), False, False, 100, sleep=lambda _: None, recent_active=4)
+        self.assertTrue(r["recent_active_complete"])
+        self.assertEqual([x["id"] for x in r["recent_active"]], ["R0", "R1", "R2", "R3"])
+        self.assertLessEqual(album.yielded, 5)  # it stops: no pages for the rest of the library
+        self.assertEqual(r["recent_active"][0]["id7"], h.id7("R0"))
+
+    def test_unordered_window_is_rejected(self):
+        r = h.collect(FakePhotosAll(FakeRecent([1000, 900, 950, 800])), False, False, 100, sleep=lambda _: None, recent_active=4)
+        self.assertFalse(r["recent_active_complete"])
+        self.assertNotIn("recent_active", r)
+
+    def test_a_window_without_dates_is_rejected(self):
+        r = h.collect(FakePhotosAll(FakeRecent([0, 0])), False, False, 100, sleep=lambda _: None, recent_active=2)
+        self.assertFalse(r["recent_active_complete"])
+
+    def test_library_smaller_than_the_window_is_complete(self):
+        r = h.collect(FakePhotosAll(FakeRecent([30, 20, 10])), False, False, 100, sleep=lambda _: None, recent_active=300)
+        self.assertTrue(r["recent_active_complete"])
+        self.assertEqual(len(r["recent_active"]), 3)
+
+    def test_503_stops_the_run(self):
+        class PyiCloudServiceUnavailableException(Exception):
+            pass
+
+        album = FakeAll(["A1", "A2"], fail_after=1, fail=PyiCloudServiceUnavailableException("x"))
+        with self.assertRaises(h.HelperError):
+            h.collect(FakePhotosAll(album), False, False, 100, sleep=lambda _: None, recent_active=5)
+
+    def test_not_asked_unless_wanted(self):
+        r = h.collect(FakePhotosAll(FakeRecent([3, 2, 1])), True, True, 100, sleep=lambda _: None)
+        self.assertNotIn("recent_active_complete", r)
+
+
 class ActiveRunTests(unittest.TestCase):
     def args(self, state_file, **kw):
         base = dict(username="a@b.c", cookie_directory="~/x", state_file=state_file, min_interval=300, max_items=100,

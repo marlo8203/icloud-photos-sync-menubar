@@ -42,7 +42,8 @@ BACKOFF_MAX = 24 * 3600
 PAGE_SIZE = 100  # photos per request in pyicloud_ipd
 PAGE_PAUSE = 0.3  # seconds between two pages
 DEFAULT_MAX_ITEMS = 20000
-DEFAULT_ACTIVE_MIN_INTERVAL = 20 * 3600  # the whole library is read at most once in 20 hours
+DEFAULT_ACTIVE_MIN_INTERVAL = 7 * 24 * 3600  # the whole library is read at most once a week
+DEFAULT_RECENT_ACTIVE = 300
 DEFAULT_MAX_ACTIVE = 60000
 
 
@@ -235,6 +236,43 @@ def read_active(album: Any, max_items: int, sleep: Callable[[float], None] = tim
     return result
 
 
+def read_recent_active(album: Any, n: int, sleep: Callable[[float], None] = time.sleep) -> Dict[str, Any]:
+    """The newest `n` photos of the active library (id, id7, date), newest first, in the same run as the other lists.
+
+    The window is reported usable (`recent_active_complete`) only when its dates are in descending order and it is
+    complete: either `n` photos were read, or the library ended earlier. It reads ceil(n / 100) pages and stops."""
+    result: Dict[str, Any] = {"recent_active_complete": False, "recent_active_n": n}
+    items: List[Dict[str, Any]] = []
+    exhausted = True
+    try:
+        for asset in album:
+            if len(items) >= n:
+                exhausted = False
+                break
+            try:
+                date = int(asset.asset_date.timestamp()) if getattr(asset, "has_asset_date", True) else 0
+            except Exception:
+                date = 0
+            items.append({"id": asset.id, "id7": id7(asset.id), "date": date})
+            if len(items) % PAGE_SIZE == 0:
+                sleep(PAGE_PAUSE)
+    except Exception as error:
+        err = classify(error)
+        if err.kind in ("unavailable", "connection", "sign_in_needed"):
+            raise err
+        result["recent_active_note"] = err.message
+        return result
+    dates = [item["date"] for item in items]
+    if not items:
+        result["recent_active_note"] = "The active library is empty."
+    elif any(d <= 0 for d in dates) or any(a < b for a, b in zip(dates, dates[1:])):
+        result["recent_active_note"] = "The newest photos are not in descending date order; the window is not used."
+    else:
+        result["recent_active"] = items
+        result["recent_active_complete"] = True
+    return result
+
+
 def classify(error: Exception) -> HelperError:
     """Turns any exception raised while reading into a HelperError."""
     if isinstance(error, HelperError):
@@ -258,6 +296,7 @@ def collect(
     sleep: Callable[[float], None] = time.sleep,
     want_active: bool = False,
     max_active: int = DEFAULT_MAX_ACTIVE,
+    recent_active: int = 0,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {"version": VERSION, "ok": True, "complete": True, "generated": int(time.time())}
     try:
@@ -265,6 +304,8 @@ def collect(
             result["deleted"] = read_album(photos.recently_deleted, max_items, sleep)
         if want_hidden:
             result["hidden"] = read_album(photos.hidden, max_items, sleep)
+        if recent_active > 0:
+            result.update(read_recent_active(photos.all, recent_active, sleep))
         if want_active:
             result.update(read_active(photos.all, max_active, sleep))
     except Exception as error:  # nothing is reported from a list that was not read to its end
@@ -291,7 +332,8 @@ def run(args: argparse.Namespace, now: float | None = None, photos_opener: Calla
         save_state(args.state_file, state)  # counted before asking, so a crash does not allow a rapid retry
         photos = photos_opener(args.username, os.path.expanduser(args.cookie_directory))
         result = collect(photos, not args.no_deleted, not args.no_hidden, args.max_items,
-                         want_active=want_active, max_active=getattr(args, "max_active", DEFAULT_MAX_ACTIVE))
+                         want_active=want_active, max_active=getattr(args, "max_active", DEFAULT_MAX_ACTIVE),
+                         recent_active=getattr(args, "recent_active", 0))
         if active_skipped:
             result["active_skipped"] = active_skipped
         record_success(state)
@@ -320,6 +362,8 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-items", type=int, default=DEFAULT_MAX_ITEMS)
     parser.add_argument("--active", action="store_true",
                         help="also read the whole active library (id7 of every photo), at most once per --active-min-interval")
+    parser.add_argument("--recent-active", type=int, nargs="?", const=DEFAULT_RECENT_ACTIVE, default=0, metavar="N",
+                        help="also list the newest N active photos (default 300): a cheap window to tell what is gone")
     parser.add_argument("--active-min-interval", type=float, default=DEFAULT_ACTIVE_MIN_INTERVAL)
     parser.add_argument("--max-active", type=int, default=DEFAULT_MAX_ACTIVE)
     parser.add_argument("--no-deleted", action="store_true")

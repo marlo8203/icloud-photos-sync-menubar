@@ -15,6 +15,14 @@ public struct ICloudAsset: Codable, Hashable {
     }
 }
 
+/// One photo of the newest window of the active library.
+public struct ICloudRecent: Codable, Hashable {
+    public let id: String
+    public let id7: String
+    public let date: Int64
+    public init(id: String, id7: String, date: Int64) { self.id = id; self.id7 = id7; self.date = date }
+}
+
 /// The answer of the helper. `ok == false` means nothing is known and nothing may be changed.
 public struct ICloudListing: Codable {
     public var version: Int?
@@ -32,11 +40,18 @@ public struct ICloudListing: Codable {
     public var activeCount: Int?
     public var activeNote: String?
     public var activeSkipped: String?
+    /// the newest photos of the active library (newest first), only when the helper checked that it is complete and ordered
+    public var recentActive: [ICloudRecent]?
+    public var recentActiveComplete: Bool?
+    public var recentActiveN: Int?
+    public var recentActiveNote: String?
 
     enum CodingKeys: String, CodingKey {
         case version, ok, complete, generated, error, message, deleted, hidden, active
         case activeComplete = "active_complete", activeCount = "active_count"
         case activeNote = "active_note", activeSkipped = "active_skipped"
+        case recentActive = "recent_active", recentActiveComplete = "recent_active_complete"
+        case recentActiveN = "recent_active_n", recentActiveNote = "recent_active_note"
     }
 
     public init(ok: Bool, complete: Bool? = nil, error: String? = nil, message: String? = nil,

@@ -465,3 +465,186 @@ private func goneFile(_ id7: String, created: Int64 = 100, in name: String = "IM
         #expect(s.entries.isEmpty)
     }
 }
+
+// MARK: - the window of the newest photos, and deleting in iCloud without full-library reads
+
+private let t0: Int64 = 1_800_000_000
+private let dayS: Int64 = 86_400
+
+private func windowListing(ids: [String], dates: [Int64], deleted: [ICloudAsset] = [], hidden: [ICloudAsset] = [],
+                           generated: Double = Double(t0), complete: Bool = true) -> ICloudListing {
+    var l = ICloudListing(ok: true, complete: true, deleted: deleted, hidden: hidden, generated: generated)
+    l.recentActive = zip(ids, dates).map { ICloudRecent(id: "id-\($0)", id7: $0, date: $1) }
+    l.recentActiveComplete = complete
+    return l
+}
+
+/// a window of 6 photos, one every two days, newest at `t0`
+private let windowDates: [Int64] = (0..<6).map { t0 - Int64($0) * 2 * dayS }
+private let windowIDs = ["QWin000", "QWin001", "QWin002", "QWin003", "QWin004", "QWin005"]
+
+private func fileAt(_ id7: String, date: Int64, name: String = "IMG_9") -> LocalFile {
+    LocalFile(path: "/d/\(name)_\(id7).HEIC", name: "\(name)_\(id7).HEIC", size: 1, modified: date, created: 1)
+}
+
+@Suite struct RecentWindowTests {
+    @Test func aFileInsideTheWindowThatIsAbsentBecomesACandidateAfterTwoObservationsFortyFiveMinutesApart() {
+        var s = GoneState()
+        let f = [fileAt("QGone01", date: t0 - 3 * dayS)]
+        let l = windowListing(ids: windowIDs, dates: windowDates)
+        recordRecentGoneRun(state: &s, listing: l, files: f, now: 1000)
+        #expect(recentGoneCandidates(state: s, files: f).isEmpty)
+        recordRecentGoneRun(state: &s, listing: l, files: f, now: 1000 + 30 * 60)  // too soon: counts as the same
+        #expect(recentGoneCandidates(state: s, files: f).isEmpty)
+        recordRecentGoneRun(state: &s, listing: l, files: f, now: 1000 + 46 * 60)
+        let c = recentGoneCandidates(state: s, files: f)
+        #expect(c.map(\.id7) == ["QGone01"])
+        #expect(c[0].reason == goneReasonRecent)
+    }
+
+    @Test func presentInTheWindowResets() {
+        var s = GoneState()
+        let f = [fileAt("QGone01", date: t0 - 3 * dayS)]
+        recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: windowDates), files: f, now: 0)
+        recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: windowDates, hidden: [ICloudAsset(id: "x", id7: "QGone01", name: "", size: 0, date: 0)]), files: f, now: 3600)
+        recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: windowDates), files: f, now: 7200)
+        #expect(recentGoneCandidates(state: s, files: f).isEmpty)  // reset: only one absence again
+    }
+
+    @Test func recentlyDeletedAndHiddenCountAsPresent() {
+        var s = GoneState()
+        let f = [fileAt("QGone01", date: t0 - 3 * dayS)]
+        let d = ICloudAsset(id: "x", id7: "QGone01", name: "", size: 0, date: 0)
+        for i in 0..<3 {
+            recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: windowDates, deleted: [d]), files: f, now: Double(i) * 3600)
+        }
+        #expect(recentGoneCandidates(state: s, files: f).isEmpty)
+    }
+
+    @Test func idCollisionMeansPresent() {
+        var s = GoneState()
+        let f = [fileAt("QWin002", date: t0 - 3 * dayS)]  // same id7 as a photo of the window
+        for i in 0..<3 { recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: windowDates), files: f, now: Double(i) * 3600) }
+        #expect(recentGoneCandidates(state: s, files: f).isEmpty)
+    }
+
+    @Test func theBoundaryMarginAndOutsideOfTheWindow() {
+        let oldest = windowDates.last!
+        var s = GoneState()
+        let atMargin = fileAt("QEdge01", date: oldest + dayS)          // not strictly newer than oldest + 1 day
+        let justInside = fileAt("QEdge02", date: oldest + dayS + 1)
+        let older = fileAt("QEdge03", date: oldest - 5 * dayS)
+        let newer = fileAt("QEdge04", date: t0 + 10)
+        let files = [atMargin, justInside, older, newer]
+        for i in 0..<3 { recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: windowDates), files: files, now: Double(i) * 3600) }
+        #expect(recentGoneCandidates(state: s, files: files).map(\.id7) == ["QEdge02"])
+    }
+
+    @Test func unorderedIncompleteOrUndatedWindowsAreRejected() {
+        var s = GoneState()
+        let f = [fileAt("QGone01", date: t0 - 3 * dayS)]
+        var unordered = windowDates; unordered.swapAt(1, 3)
+        #expect(!recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: unordered), files: f, now: 0))
+        #expect(!recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: windowDates, complete: false), files: f, now: 0))
+        #expect(!recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: [0, 0, 0, 0, 0, 0]), files: f, now: 0))
+        var noLists = windowListing(ids: windowIDs, dates: windowDates); noLists.deleted = nil
+        #expect(!recordRecentGoneRun(state: &s, listing: noLists, files: f, now: 0))
+        #expect(s == GoneState())
+    }
+
+    @Test func aWindowThatMissesMostFilesJudgesNothing() {
+        var s = GoneState()
+        let files = (0..<12).map { fileAt(String(format: "QM%05d", $0), date: t0 - dayS * 3 / 2, name: "IMG_\($0)") }
+        for i in 0..<3 { recordRecentGoneRun(state: &s, listing: windowListing(ids: windowIDs, dates: windowDates), files: files, now: Double(i) * 3600) }
+        #expect(recentGoneCandidates(state: s, files: files).isEmpty)
+    }
+
+    @Test func theFourFilesOfTheRealAccountShapeBecomeCandidates() {
+        var s = GoneState()
+        let gone = ["QVhNWjY", "QVdDUmN", "QVNUTEV", "QVhLYnZ"]
+        let files = gone.enumerated().map { fileAt($0.element, date: t0 - Int64($0.offset) * 600 - dayS * 3 / 2, name: "IMG_715\($0.offset + 2)") }
+            + [fileAt("QWin001", date: windowDates[1])]
+        let l = windowListing(ids: windowIDs, dates: windowDates)
+        recordRecentGoneRun(state: &s, listing: l, files: files, now: 0)
+        #expect(allGoneCandidates(state: s, files: files).isEmpty)
+        recordRecentGoneRun(state: &s, listing: l, files: files, now: 46 * 60)
+        #expect(Set(allGoneCandidates(state: s, files: files).map(\.id7)) == Set(gone))
+    }
+
+    @Test func oldStateFilesStillLoad() throws {
+        let old = #"{"firstRun": 5, "entries": {}}"#
+        let s = try JSONDecoder().decode(GoneState.self, from: Data(old.utf8))
+        #expect(s.firstRun == 5 && s.recent.isEmpty)
+    }
+}
+
+private func trash(_ id7: String, date: Int64) -> TrashCandidate {
+    TrashCandidate(name: "IMG_1_\(id7).HEIC", size: 1, createdUnix: date, trashedUnix: 0, path: "/d/IMG_1_\(id7).HEIC")
+}
+
+@Suite struct ICloudDeleteClassificationTests {
+    let now = Date(timeIntervalSince1970: Double(t0) + 600)
+
+    @Test func inRecentlyDeletedIsAlreadyDeleted() {
+        let d = ICloudAsset(id: "x", id7: "QDel001", name: "", size: 0, date: 0)
+        let l = windowListing(ids: windowIDs, dates: windowDates, deleted: [d])
+        #expect(classifyForICloudDelete(trash("QDel001", date: t0 - dayS), snapshot: l, goneState: GoneState(), now: now) == .alreadyDeleted)
+    }
+
+    @Test func hiddenCannotBeReachedByDeleteList() {
+        let h = ICloudAsset(id: "x", id7: "QHid001", name: "", size: 0, date: 0)
+        let l = windowListing(ids: windowIDs, dates: windowDates, hidden: [h])
+        #expect(classifyForICloudDelete(trash("QHid001", date: t0 - dayS), snapshot: l, goneState: GoneState(), now: now) == .hidden)
+    }
+
+    @Test func presentInTheWindowIsSent() {
+        let l = windowListing(ids: windowIDs, dates: windowDates)
+        #expect(classifyForICloudDelete(trash("QWin002", date: windowDates[2]), snapshot: l, goneState: GoneState(), now: now) == .send)
+    }
+
+    @Test func absentFromTheWindowWhileInsideItIsGone() {
+        let l = windowListing(ids: windowIDs, dates: windowDates)
+        if case .gone = classifyForICloudDelete(trash("QGone01", date: t0 - 3 * dayS), snapshot: l, goneState: GoneState(), now: now) {} else {
+            Issue.record("expected gone")
+        }
+    }
+
+    @Test func olderThanTheWindowIsSentUnlessTheLibraryReadSaysGone() {
+        let l = windowListing(ids: windowIDs, dates: windowDates)
+        let old = trash("QOld001", date: windowDates.last! - 30 * dayS)
+        #expect(classifyForICloudDelete(old, snapshot: l, goneState: GoneState(), now: now) == .send)
+        var s = GoneState()
+        var e = GoneObservation(); e.absentRuns = [1, 2]
+        s.entries["QOld001"] = e
+        if case .gone = classifyForICloudDelete(old, snapshot: l, goneState: s, now: now) {} else { Issue.record("expected gone") }
+    }
+
+    @Test func noUsableSnapshotMeansWait() {
+        let t = trash("QWin002", date: windowDates[2])
+        #expect(classifyForICloudDelete(t, snapshot: nil, goneState: GoneState(), now: now) == .noSnapshot)
+        let stale = windowListing(ids: windowIDs, dates: windowDates, generated: Double(t0) - 3 * 3600)
+        #expect(classifyForICloudDelete(t, snapshot: stale, goneState: GoneState(), now: now) == .noSnapshot)
+        #expect(classifyForICloudDelete(t, snapshot: ICloudListing(ok: false, error: "backoff"), goneState: GoneState(), now: now) == .noSnapshot)
+    }
+
+    @Test func aNameWithoutAnID7IsSentAsBefore() {
+        let t = TrashCandidate(name: "IMG_1.HEIC", size: 1, createdUnix: t0, trashedUnix: 0, path: "/d/IMG_1.HEIC")
+        #expect(classifyForICloudDelete(t, snapshot: nil, goneState: GoneState(), now: now) == .send)
+    }
+}
+
+@Suite struct DeleteRetryTests {
+    @Test func onlyRealFailuresAreRetried() {
+        #expect(deleteListShouldRetry(exitCode: 2, output: "boom"))
+        #expect(deleteListShouldRetry(exitCode: 1, output: "Delete list summary: deleted=0 not_found=0 failed=1 ambiguous=0"))
+    }
+
+    @Test func onlyNotFoundIsDoneAndNotRetried() {
+        #expect(!deleteListShouldRetry(exitCode: 1, output: "Delete list summary: deleted=0 not_found=2 failed=0 ambiguous=0"))
+    }
+
+    @Test func aRunKilledByOurOwnStopIsNotRetried() {
+        #expect(!deleteListShouldRetry(exitCode: 15, output: "Scanned 16000 assets"))
+        #expect(!deleteListShouldRetry(exitCode: 143, output: ""))
+    }
+}

@@ -16,6 +16,7 @@ var useLibrary = false
 var libraryJSON = ""
 var goneStatePath = ""
 var goneAt: Double? = nil
+var goneTwiceMinutes: Double? = nil
 var args = CommandLine.arguments.dropFirst()
 while let arg = args.popFirst() {
     switch arg {
@@ -26,6 +27,7 @@ while let arg = args.popFirst() {
     case "--library-json": libraryJSON = args.popFirst() ?? ""
     case "--gone-state": goneStatePath = args.popFirst() ?? ""
     case "--gone-at": goneAt = Double(args.popFirst() ?? "")
+    case "--gone-twice": goneTwiceMinutes = Double(args.popFirst() ?? "")  // simulate a second run N minutes later
     default: print("unknown option \(arg)"); exit(2)
     }
 }
@@ -45,19 +47,28 @@ print("would hide in Photos: \(plan.hides.count) photo(s) (files stay)")
 for entry in plan.hides { print("  hide   \(entry.item.path)") }
 
 // photos that vanished from iCloud: needs the whole-library list in the listing (`helper --active`)
-if listing.activeComplete == true || !goneStatePath.isEmpty {
+if listing.activeComplete == true || listing.recentActiveComplete == true || !goneStatePath.isEmpty {
     var state = GoneState()
     if !goneStatePath.isEmpty, let raw = FileManager.default.contents(atPath: goneStatePath),
        let decoded = try? JSONDecoder().decode(GoneState.self, from: raw) { state = decoded }
     let at = goneAt ?? listing.generated ?? Date().timeIntervalSince1970
     let counted = recordGoneRun(state: &state, listing: listing, files: index.files, now: at)
+    let recentCounted = recordRecentGoneRun(state: &state, listing: listing, files: index.files, now: at)
     print("\nGone from iCloud (read only; nothing is saved):")
-    print(counted ? "  this run is complete (\(listing.activeCount ?? 0) active photos) and would be recorded"
-                  : "  this run changes nothing: \(listing.activeNote ?? listing.activeSkipped ?? "no complete whole-library list")")
-    let candidates = goneCandidates(state: state, files: index.files)
+    print(counted ? "  whole library: complete (\(listing.activeCount ?? 0) active photos), would be recorded"
+                  : "  whole library: changes nothing (\(listing.activeNote ?? listing.activeSkipped ?? "no complete list"))")
+    print(recentCounted ? "  newest photos: usable window of \(listing.recentActive?.count ?? 0), would be recorded"
+                        : "  newest photos: changes nothing (\(listing.recentActiveNote ?? "no usable window"))")
+    if let minutes = goneTwiceMinutes {
+        print("  absent after the first observation, waiting: \(state.recent.filter { $0.value.absentRuns.count == 1 }.count)")
+        recordGoneRun(state: &state, listing: listing, files: index.files, now: at + minutes * 60)
+        recordRecentGoneRun(state: &state, listing: listing, files: index.files, now: at + minutes * 60)
+        print("  --- after a second observation \(Int(minutes)) minutes later ---")
+    }
+    let candidates = allGoneCandidates(state: state, files: index.files)
     print("  would offer (delete from Photos + Trash): \(candidates.count)")
-    for c in candidates { print("    \(c.file.path)  because: \(c.reason) (absent in 2 complete runs a day apart)") }
-    let waiting = state.entries.filter { $0.value.absentRuns.count == 1 }.count
+    for c in candidates { print("    \(c.file.path)  because: \(c.reason)") }
+    let waiting = state.entries.filter { $0.value.absentRuns.count == 1 }.count + state.recent.filter { $0.value.absentRuns.count == 1 }.count
     print("  absent once, waiting for a second run: \(waiting)")
 }
 

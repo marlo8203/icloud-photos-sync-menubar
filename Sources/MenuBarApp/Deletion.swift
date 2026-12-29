@@ -6,13 +6,13 @@ import UserNotifications
 enum Deletion {
     /// Deletes the photos in iCloud with `icloudpd --delete-list`. iCloud keeps them in "Recently Deleted"
     /// for about 30 days. A dry run only reports what would happen.
-    static func deleteFromICloud(_ items: [TrashCandidate], dryRun: Bool) async -> (ok: Bool, output: String) {
-        guard !items.isEmpty else { return (true, "") }
+    static func deleteFromICloud(_ items: [TrashCandidate], dryRun: Bool) async -> (ok: Bool, output: String, exitCode: Int32) {
+        guard !items.isEmpty else { return (true, "", 0) }
         let listURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("icloudpd-delete-\(UUID().uuidString).txt")
         defer { try? FileManager.default.removeItem(at: listURL) }
         do { try writeDeleteList(items, to: listURL) } catch {
-            return (false, "Cannot write list: \(error.localizedDescription)")
+            return (false, "Cannot write list: \(error.localizedDescription)", -1)
         }
         var args = Launcher.commonArgs() + [
             "--password-provider", "keyring",
@@ -23,7 +23,7 @@ enum Deletion {
         appendAudit(mode: dryRun ? "DRY-RUN" : "DELETE", items: items)
         let (code, text) = await Launcher.runOnce(args: args)
         let ok = deleteListSucceeded(exitCode: code, output: text)
-        return (ok, text + (ok ? "" : "\n(exit code \(code))"))
+        return (ok, text + (ok ? "" : "\n(exit code \(code))"), code)
     }
 
     /// Moves the downloaded files to the Trash, so they can still be restored from there.
