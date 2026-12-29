@@ -283,6 +283,7 @@ private struct PhotosPane: View {
     @AppStorage(Prefs.mirrorHidden) private var mirrorHidden = false
     @AppStorage(Prefs.mirrorLibrary) private var mirrorLibrary = false
     @AppStorage(Prefs.mirrorGone) private var mirrorGone = false
+    @AppStorage(Prefs.purgeICloud) private var purgeICloud = false
     @AppStorage(Prefs.photosLibrary) private var photosLibrary = ""
     @AppStorage(Prefs.minAgeDays) private var minAgeDays = 0.0
     @AppStorage(Prefs.exportNewToDisk) private var exportNew = false
@@ -346,6 +347,11 @@ private struct PhotosPane: View {
             Section("Photos that vanished from iCloud") {
                 Toggle("Offer to delete photos that are gone from iCloud entirely", isOn: $mirrorGone)
                 Text("Off by default. Photos permanently deleted from “Recently Deleted” are in no list any more. Recent photos are checked against the newest 300 photos of iCloud on every pass: one that is in no list in two passes at least 45 minutes apart is offered. For older photos the app reads the whole iCloud library once a week (one slow, careful read, only when the count agrees with what iCloud reports) and offers a photo that is in no list in two such reads. The review window offers them to delete from Photos and move the file to the Trash. Never automatic, whatever the safety limit is. Needs the file match policy name-id7 and the main library.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("When you delete photos for good on the Mac") {
+                Toggle("Offer to remove them from iCloud's Recently Deleted for good", isOn: $purgeICloud)
+                Text("Off by default. Deleting in Photos' Recently Deleted does not remove the photo from iCloud's Recently Deleted (Apple does that after about 30 days). With this switch the review window offers to purge such photos, one request each, after a warning. It cannot be undone, is never automatic, and its request to iCloud is untested: try it with one test photo first.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Safety") {

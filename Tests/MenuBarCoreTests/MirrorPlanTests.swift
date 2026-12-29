@@ -648,3 +648,64 @@ private func trash(_ id7: String, date: Int64) -> TrashCandidate {
         #expect(!deleteListShouldRetry(exitCode: 143, output: ""))
     }
 }
+
+// MARK: - deletions on the Mac seen through the change history, and purging in iCloud
+
+private func known(_ name: String, size: Int64 = 10, created: Int64 = 100) -> KnownAsset { KnownAsset(name: name, size: size, created: created) }
+
+@Suite struct MacDeletionTests {
+    @Test func aDeletedKnownPhotoIsReportedEvenIfItWasNeverSeenInTheTrash() {
+        var index = AssetIndex()
+        index.assets["L1"] = known("IMG_1_QAAAAAA.HEIC")
+        let gone = applyHistory(index: &index, delta: HistoryDelta(inserted: [], deleted: ["L1", "L-not-ours"]))
+        #expect(gone == [known("IMG_1_QAAAAAA.HEIC")])
+        #expect(index.assets.isEmpty)
+    }
+
+    @Test func aPhotoAddedAndDeletedBetweenTwoLooksIsStillReported() {
+        var index = AssetIndex()
+        let gone = applyHistory(index: &index, delta: HistoryDelta(inserted: [("L2", known("IMG_2.HEIC")), ("L3", nil)], deleted: ["L2", "L3"]))
+        #expect(gone == [known("IMG_2.HEIC")])
+    }
+
+    @Test func aPhotoThatIsNotOursIsNeverKept() {
+        var index = AssetIndex()
+        _ = applyHistory(index: &index, delta: HistoryDelta(inserted: [("L4", nil)], deleted: []))
+        #expect(index.assets.isEmpty)
+    }
+
+    @Test func theLogKeepsEntriesForThirtyFiveDaysAndNoDuplicates() {
+        var log: [MacDeleted] = []
+        recordMacDeleted(&log, assets: [known("IMG_1_QAAAAAA.HEIC")], now: 0)
+        recordMacDeleted(&log, assets: [known("IMG_1_QAAAAAA.HEIC")], now: 10)
+        #expect(log.count == 1)
+        recordMacDeleted(&log, assets: [], now: 36 * 86400)
+        #expect(log.isEmpty)
+    }
+
+    private func snapshot(deleted: [String], age: Double = 60) -> ICloudListing {
+        ICloudListing(ok: true, complete: true,
+                      deleted: deleted.map { ICloudAsset(id: "id-\($0)", id7: $0, name: "", size: 0, date: 0) }, hidden: [],
+                      generated: Date().timeIntervalSince1970 - age)
+    }
+
+    @Test func purgeNeedsBothDeletedOnTheMacAndInICloudsRecentlyDeleted() {
+        let log = [MacDeleted(name: "IMG_1_QAAAAAA.HEIC", size: 1, created: 1, at: 0), MacDeleted(name: "IMG_2_QBBBBBB.HEIC", size: 1, created: 1, at: 0)]
+        let c = purgeCandidates(log: log, snapshot: snapshot(deleted: ["QAAAAAA", "QCCCCCC"]))
+        #expect(c.map(\.name) == ["IMG_1_QAAAAAA.HEIC"])  // QBBBBBB is not in iCloud's Recently Deleted; QCCCCCC was not deleted on the Mac
+    }
+
+    @Test func noPurgeWithoutAUsableFreshSnapshot() {
+        let log = [MacDeleted(name: "IMG_1_QAAAAAA.HEIC", size: 1, created: 1, at: 0)]
+        #expect(purgeCandidates(log: log, snapshot: nil).isEmpty)
+        #expect(purgeCandidates(log: log, snapshot: snapshot(deleted: ["QAAAAAA"], age: 3 * 3600)).isEmpty)
+        #expect(purgeCandidates(log: log, snapshot: ICloudListing(ok: false, error: "unavailable")).isEmpty)
+    }
+
+    @Test func aNameWithoutAnID7OrWithASharedID7IsNeverPurged() {
+        let plain = [MacDeleted(name: "IMG_1.HEIC", size: 1, created: 1, at: 0)]
+        #expect(purgeCandidates(log: plain, snapshot: snapshot(deleted: ["QAAAAAA"])).isEmpty)
+        let twice = [MacDeleted(name: "IMG_1_QAAAAAA.HEIC", size: 1, created: 1, at: 0), MacDeleted(name: "IMG_9_QAAAAAA.HEIC", size: 2, created: 1, at: 0)]
+        #expect(purgeCandidates(log: twice, snapshot: snapshot(deleted: ["QAAAAAA"])).isEmpty)
+    }
+}

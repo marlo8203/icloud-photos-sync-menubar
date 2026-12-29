@@ -50,6 +50,8 @@ enum Prefs {
     static let mirrorLibrary = "mirrorLibraryFromICloud"
     /// files of photos that vanished from iCloud entirely (probably deleted permanently): offered, never automatic
     static let mirrorGone = "mirrorGoneFromICloud"
+    /// photos deleted permanently on the Mac: offer to purge them from iCloud's Recently Deleted (irreversible)
+    static let purgeICloud = "purgeICloudFromMac"
     static let exportNewToDisk = "exportNewToDisk"
     /// the Apple ID that was signed in successfully (no default)
     static let linkedAccount = "linkedAccount"
@@ -96,7 +98,7 @@ enum Prefs {
             autoImportToPhotos: false,
             autoDeleteICloud: false, autoDeleteDisk: false,
             confirmLargeDeletes: true, confirmThreshold: 20,
-            mirrorDisk: false, mirrorPhotos: false, mirrorHidden: false, mirrorLibrary: false, mirrorGone: false, exportNewToDisk: false,
+            mirrorDisk: false, mirrorPhotos: false, mirrorHidden: false, mirrorLibrary: false, mirrorGone: false, purgeICloud: false, exportNewToDisk: false,
         ])
     }
 

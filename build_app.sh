@@ -45,6 +45,7 @@ fi
 # the read-only helper that lists iCloud's "Recently Deleted" and "Hidden" (runs with the Python of icloudpd)
 mkdir -p "$APP/Contents/Resources/helper"
 cp helper/icloud_lists.py "$APP/Contents/Resources/helper/icloud_lists.py"
+cp helper/icloud_purge.py "$APP/Contents/Resources/helper/icloud_purge.py"
 
 mkdir -p "$APP/Contents/Resources/icloudpd-src"
 rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.egg-info' "$ICLOUDPD_SRC/" "$APP/Contents/Resources/icloudpd-src/"

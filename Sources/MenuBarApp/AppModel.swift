@@ -41,6 +41,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var libraryStatus = ""
     /// files of photos that vanished from iCloud: always wait for the user
     @Published private(set) var pendingGone: [GoneCandidate] = []
+    /// photos deleted permanently on the Mac that are still in iCloud's Recently Deleted: purge only after a confirmation
+    @Published private(set) var pendingPurge: [MacDeleted] = []
     @Published private(set) var exportStatus = ""
     /// the sign-in (password and code in the browser) is shared by the menu, notifications and the settings
     let account = AccountModel()
@@ -67,6 +69,19 @@ final class AppModel: ObservableObject {
     private var goneState = AppModel.loadGoneState()
     private var goneOffered = ""
     private var unobservedListing: ICloudListing?
+    private var macDeletedLog: [MacDeleted] = AppModel.loadJSON("mac-deleted.json") ?? []
+    /// Mac deletions seen through the change history that still have to go through the iCloud deletion path
+    private var historyPending: [TrashCandidate] = AppModel.loadJSON("history-deletions.json") ?? []
+    private var purgeOffered = ""
+
+    private static func loadJSON<T: Decodable>(_ name: String) -> T? {
+        guard let data = try? Data(contentsOf: supportFile(name)) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    private static func saveJSON<T: Encodable>(_ value: T, _ name: String) {
+        if let data = try? JSONEncoder().encode(value) { try? data.write(to: supportFile(name)) }
+    }
     private var lastPendingSignature = ""
     private var deletedFromICloud: Set<String> = AppModel.loadDeletedFromICloud()
     private let notificationDelegate = NotificationDelegate()
@@ -638,7 +653,7 @@ final class AppModel: ObservableObject {
     private func checkLibrary() {
         let d = UserDefaults.standard
         guard d.bool(forKey: Prefs.autoDeleteICloud) || d.bool(forKey: Prefs.autoDeleteDisk)
-                || d.bool(forKey: Prefs.exportNewToDisk) else { return }
+                || d.bool(forKey: Prefs.exportNewToDisk) || d.bool(forKey: Prefs.purgeICloud) else { return }
         let modified = libraryModified()
         if modified > libraryStamp {  // still changing: wait until it is quiet
             libraryStamp = modified
@@ -679,6 +694,44 @@ final class AppModel: ObservableObject {
     /// Runs after every sync pass: what was deleted in Photos is deleted from iCloud and/or the disk,
     /// depending on the two switches in Settings. Above the limit it asks first.
     private func autoDeletePass() async {
+        await historyPass()
+        await autoDeleteInner()
+        await purgePass()
+    }
+
+    // MARK: - Deleted on the Mac, also when the trash of Photos was emptied before the pass looked
+
+    /// Photos' change history reports a photo that was deleted for good even if it was never seen in the trash (the
+    /// user emptied it within a minute). Only photos of the download folder are known (see `PhotosHistory`).
+    private func historyPass() async {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: Prefs.autoDeleteICloud) || d.bool(forKey: Prefs.autoDeleteDisk) || d.bool(forKey: Prefs.purgeICloud),
+              !needsSignIn else { return }
+        if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+            _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        }
+        let directory = d.string(forKey: Prefs.directory) ?? ""
+        let tokenURL = AppModel.supportFile("photos-delete-token.data"), indexURL = AppModel.supportFile("photos-asset-index.json")
+        let (index, result) = await Task.detached(priority: .utility) { () -> (LocalFileIndex, PhotosHistory.Result) in
+            let files = LocalFileIndex(directory: directory)
+            let names = Set(files.files.map { $0.name.uppercased() })
+            return (files, PhotosHistory.look(tokenURL: tokenURL, indexURL: indexURL, knownNames: names))
+        }.value
+        if result.baseline { AppLog.write("info: started watching Photos' change history for deletions") }
+        if !result.note.isEmpty { AppLog.write("info: \(result.note)") }
+        guard !result.deleted.isEmpty else { return }
+        AppLog.write("\(result.deleted.count) photo(s) were deleted on the Mac and are no longer in its trash")
+        recordMacDeleted(&macDeletedLog, assets: result.deleted, now: Date().timeIntervalSince1970)
+        AppModel.saveJSON(macDeletedLog, "mac-deleted.json")
+        for asset in result.deleted {
+            let path = index.files.first { $0.name.uppercased() == asset.name.uppercased() }?.path ?? ""
+            let item = TrashCandidate(name: asset.name, size: asset.size, createdUnix: asset.created, trashedUnix: 0, path: path)
+            if !historyPending.contains(where: { $0.id == item.id }) { historyPending.append(item) }
+        }
+        AppModel.saveJSON(historyPending, "history-deletions.json")
+    }
+
+    private func autoDeleteInner() async {
         let d = UserDefaults.standard
         let wantICloud = d.bool(forKey: Prefs.autoDeleteICloud)
         let wantDisk = d.bool(forKey: Prefs.autoDeleteDisk)
@@ -695,7 +748,7 @@ final class AppModel: ObservableObject {
             AppLog.write("automatic deletion skipped: \(error.localizedDescription)")
             return
         }
-        let found = scan.candidates
+        let found = scan.candidates + historyPending.filter { pending in !scan.candidates.contains { $0.id == pending.id } }
         // A photo is forgotten only when it is no longer in Photos' trash (restored or emptied), and not when its
         // file is gone: icloudpd downloads a file again while its photo is still in iCloud, and handling it
         // again each time would delete the same file in a loop.
@@ -830,6 +883,11 @@ final class AppModel: ObservableObject {
         }
         deletedFromICloud.formUnion(items.map(\.id))  // handled: not touched again while it stays in the trash
         saveDeletedFromICloud()
+        if !historyPending.isEmpty {
+            let handled = Set(items.map(\.id))
+            historyPending.removeAll { handled.contains($0.id) }
+            AppModel.saveJSON(historyPending, "history-deletions.json")
+        }
         pendingDeletion = []
         lastPendingSignature = ""
         if !summary.isEmpty {
@@ -926,6 +984,62 @@ final class AppModel: ObservableObject {
             askToConfirmMirror(plan)
         } else {
             await performMirror(plan)
+        }
+    }
+
+    // MARK: - Deleted permanently on the Mac: purge in iCloud (irreversible, always confirmed)
+
+    private func purgePass() async {
+        guard UserDefaults.standard.bool(forKey: Prefs.purgeICloud), !needsSignIn else { pendingPurge = []; return }
+        let snapshot = await deleteSnapshot()
+        pendingPurge = purgeCandidates(log: macDeletedLog, snapshot: snapshot)
+        guard !pendingPurge.isEmpty else { purgeOffered = ""; return }
+        let signature = pendingPurge.compactMap(\.id7).sorted().joined(separator: ",")
+        guard signature != purgeOffered else { return }
+        purgeOffered = signature
+        AppLog.write("waiting for confirmation: \(pendingPurge.count) photo(s) deleted permanently on the Mac are still in iCloud's Recently Deleted")
+        notify("Photos Sync: \(pendingPurge.count) photos could be removed from iCloud for good",
+               "You deleted them permanently on the Mac. They are still in iCloud's Recently Deleted. Open the menu to review them; nothing is removed before you confirm, and it cannot be undone.")
+    }
+
+    /// The button in the review window (after its own warning dialog).
+    func applyPurge() {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Remove \(pendingPurge.count) photos from iCloud for good?"
+        alert.informativeText = "They were deleted permanently on the Mac. They will be removed from iCloud's Recently Deleted. This cannot be undone."
+        alert.addButton(withTitle: "Remove for good")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        runSerialized { await self.performPurge() }
+    }
+
+    func dismissPurge() {
+        AppLog.write("purging from iCloud skipped by the user")
+        pendingPurge = []
+    }
+
+    private func performPurge() async {
+        guard !mirroring else { return }
+        mirroring = true
+        defer { mirroring = false }
+        let items = pendingPurge
+        guard !items.isEmpty else { return }
+        appendAudit(mode: "PURGE", items: items.map(\.trashCandidate))
+        let ids = items.compactMap(\.id7)
+        AppLog.write("PURGE \(ids.count) photo(s) from iCloud: one request each, no retries")
+        let result = await ICloudPurge.run(id7s: ids)
+        let done = Set(result.purged ?? [])
+        macDeletedLog.removeAll { entry in entry.id7.map { done.contains($0) } ?? false }
+        AppModel.saveJSON(macDeletedLog, "mac-deleted.json")
+        pendingPurge = pendingPurge.filter { !done.contains($0.id7 ?? "") }
+        if result.ok {
+            libraryStatus = "\(done.count) removed from iCloud for good at " + Date().formatted(date: .omitted, time: .shortened)
+            AppLog.write("PURGE done: \(done.count) removed. Skipped: \(result.skipped ?? [:])")
+        } else {
+            libraryStatus = "Removing from iCloud stopped: \(result.message ?? "see the log")"
+            AppLog.write("problem: PURGE stopped after \(done.count) photo(s): \(result.error ?? "") \(result.message ?? "") (failed: \(result.failed ?? "-")); nothing is retried")
         }
     }
 

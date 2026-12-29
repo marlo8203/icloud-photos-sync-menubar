@@ -60,3 +60,35 @@ enum ICloudLists {
         return Answer(listing: listing, exitCode: code)
     }
 }
+
+/// Removes photos from iCloud's "Recently Deleted" for good, through `helper/icloud_purge.py`. This WRITES to iCloud and
+/// cannot be undone; it is only called after the user confirmed the list in the review window.
+enum ICloudPurge {
+    struct Result: Decodable {
+        var ok: Bool
+        var error: String?
+        var message: String?
+        var purged: [String]?
+        var failed: String?
+        var skipped: [String: String]?
+    }
+
+    static func run(id7s: [String]) async -> Result {
+        guard let lists = ICloudLists.scriptPath() else { return Result(ok: false, error: "other", message: "helper is missing") }
+        let script = URL(fileURLWithPath: lists).deletingLastPathComponent().appendingPathComponent("icloud_purge.py").path
+        guard FileManager.default.fileExists(atPath: script) else { return Result(ok: false, error: "other", message: "icloud_purge.py is missing") }
+        let idsFile = FileManager.default.temporaryDirectory.appendingPathComponent("purge-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: idsFile) }
+        do { try id7s.joined(separator: "\n").write(to: idsFile, atomically: true, encoding: .utf8) } catch {
+            return Result(ok: false, error: "other", message: "cannot write the list")
+        }
+        let state = URL(fileURLWithPath: ICloudLists.stateFile()).deletingLastPathComponent().appendingPathComponent("icloud-purge-state.json").path
+        let args = [script, "--username", UserDefaults.standard.string(forKey: Prefs.username) ?? "",
+                    "--ids-file", idsFile.path, "--state-file", state, "--apply"]
+        let (_, text) = await Launcher.runPython(args: args, timeout: 600)
+        for line in text.split(whereSeparator: \.isNewline).reversed() where line.hasPrefix("{") {
+            if let data = line.data(using: .utf8), let result = try? JSONDecoder().decode(Result.self, from: data) { return result }
+        }
+        return Result(ok: false, error: "other", message: "unreadable answer: \(text.suffix(200))")
+    }
+}

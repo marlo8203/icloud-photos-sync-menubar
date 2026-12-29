@@ -266,6 +266,35 @@ downloaded and imported. Decisions:
   confirmation. Every hide and unhide is appended to `deletions.log` (`HIDE`, `UNHIDE`) and shown in Sync Activity.
 - Only photos whose file is in the download folder and whose copy is in Photos are hidden; others are skipped.
 
+## Deleting for good on the Mac
+
+Two gaps of *Deleting what you deleted in Photos* are closed here.
+
+**A photo that never showed up in the trash.** The app finds Mac deletions in the trash of Photos, which it looks at
+about a minute after Photos changed. If you emptied *Recently Deleted* in Photos before that, the photo was never seen
+and stayed active in iCloud. Now the app also reads PhotoKit's **persistent change history** (its own token,
+`photos-delete-token.data`) and keeps a small index of the photos of the download folder (`photos-asset-index.json`:
+local identifier → name, size, date), so a deleted photo can be named after it is gone. Such photos take the same
+path as the others (the classification above, then `--delete-list`); they are remembered in `history-deletions.json`
+until handled. Only photos that came from the download folder are known; the first look only builds the index, and
+if Photos has dropped the history, deletions in between cannot be known (logged).
+
+**Purging in iCloud (irreversible, off by default).** Deleting for good on the Mac does not remove the photo from
+iCloud's *Recently Deleted*; Apple does that after about 30 days. A switch (*Offer to remove them from iCloud's Recently
+Deleted for good*) lets the review window offer it for a photo that (1) is in iCloud's *Recently Deleted* in the newest
+helper list (younger than two hours), and (2) was reported deleted by the change history (so it was deleted for good on
+the Mac, not merely trashed). Never automatic: the window shows *deleted permanently on the Mac: remove from iCloud for
+good (cannot be undone)*; its own button opens a warning dialog; the audit lines are `PURGE` in `deletions.log`.
+
+The write is a separate tool, `helper/icloud_purge.py`; `icloud_lists.py` stays read-only. It reads *Recently Deleted*,
+takes only photos whose id7 matches exactly one photo that is marked deleted and not yet purged, and sends **one request
+per photo** (`records/modify`, an `update` of the `CPLAsset` with its `recordChangeTag`, field `isExpunged` set to 1; see
+`python3 helper/icloud_purge.py --print-shape`), without retries, with a pause between photos; the first error stops
+everything, and the tool backs off after a failure. **This request is unverified**: no public source documents how
+iCloud purges a photo. The shape follows the request icloudpd uses to delete one (`isDeleted`), and `isExpunged` /
+`dateExpunged` are fields the iCloud web client lists for a `CPLAsset`. It has never been sent to iCloud; try it
+first with one dedicated test photo.
+
 ## Photos that have no file on the disk
 
 Most photos in your Photos library may have no file in `~/Pictures/iCloud` any more (or never had). A fourth switch,
@@ -350,7 +379,7 @@ minutes.
 |---|---|
 | `~/Library/Logs/icloudpd-menubar/icloudpd.log` | `icloudpd` output and the app's own messages |
 | `~/Library/Logs/icloudpd-menubar/deletions.log` | audit log of dry runs, deletions and moves to the Trash |
-| `~/Library/Application Support/icloudpd-menubar/` | `activity.json` (history), `imported.json`, `deleted-from-icloud.json`, `mirrored-from-icloud.json`, `mirrored-hidden.json` (photos the app hid), `gone-observations.json`, `icloud-lists-last.json` (last list), `icloud-lists-state.json` (back-off of the helper), `photos-change-token.data` |
+| `~/Library/Application Support/icloudpd-menubar/` | `activity.json` (history), `imported.json`, `deleted-from-icloud.json`, `mirrored-from-icloud.json`, `mirrored-hidden.json` (photos the app hid), `gone-observations.json`, `mac-deleted.json`, `history-deletions.json`, `photos-asset-index.json`, `photos-delete-token.data`, `icloud-purge-state.json`, `icloud-lists-last.json` (last list), `icloud-lists-state.json` (back-off of the helper), `photos-change-token.data` |
 | `~/.pyicloud/` | the iCloud session, written by `icloudpd` |
 | macOS preferences, `com.marlo.icloudpd-menubar` | the settings |
 
