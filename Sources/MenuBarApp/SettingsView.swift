@@ -282,6 +282,7 @@ private struct PhotosPane: View {
     @AppStorage(Prefs.mirrorPhotos) private var mirrorPhotos = false
     @AppStorage(Prefs.mirrorHidden) private var mirrorHidden = false
     @AppStorage(Prefs.mirrorLibrary) private var mirrorLibrary = false
+    @AppStorage(Prefs.mirrorGone) private var mirrorGone = false
     @AppStorage(Prefs.photosLibrary) private var photosLibrary = ""
     @AppStorage(Prefs.minAgeDays) private var minAgeDays = 0.0
     @AppStorage(Prefs.exportNewToDisk) private var exportNew = false
@@ -341,6 +342,11 @@ private struct PhotosPane: View {
                 Text("Off by default. Photos that are in your Photos library but have no file in the download folder are matched by original file name, size and date (all three must agree; unclear matches are skipped). They are never changed by themselves: the menu shows a list and you confirm it every time, whatever the safety limit is. It uses the switches above for what to do (delete from Photos, hide).")
                     .font(.caption).foregroundStyle(.secondary)
                 if !app.libraryStatus.isEmpty { Text(app.libraryStatus).font(.callout).foregroundStyle(.secondary) }
+            }
+            Section("Photos that vanished from iCloud") {
+                Toggle("Offer to delete photos that are gone from iCloud entirely", isOn: $mirrorGone)
+                Text("Off by default. Photos permanently deleted from “Recently Deleted” are in no list any more. Once a day the app reads the whole iCloud library (one slow, careful read, only when the count agrees with what iCloud reports). A downloaded photo that is in no list in two complete runs a day apart is offered in the review window, to delete from Photos and move its file to the Trash. Never automatic, whatever the safety limit is. Needs the file match policy name-id7 and the main library.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Safety") {
                 Toggle("Ask for confirmation when many photos are deleted at once (both directions)", isOn: $confirmLarge)

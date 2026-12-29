@@ -26,6 +26,18 @@ public struct ICloudListing: Codable {
     public var message: String?
     public var deleted: [ICloudAsset]?
     public var hidden: [ICloudAsset]?
+    /// id7 of every photo of the active library, only when the helper read it completely and the count agrees
+    public var active: [String]?
+    public var activeComplete: Bool?
+    public var activeCount: Int?
+    public var activeNote: String?
+    public var activeSkipped: String?
+
+    enum CodingKeys: String, CodingKey {
+        case version, ok, complete, generated, error, message, deleted, hidden, active
+        case activeComplete = "active_complete", activeCount = "active_count"
+        case activeNote = "active_note", activeSkipped = "active_skipped"
+    }
 
     public init(ok: Bool, complete: Bool? = nil, error: String? = nil, message: String? = nil,
                 deleted: [ICloudAsset]? = nil, hidden: [ICloudAsset]? = nil, generated: Double? = nil) {
@@ -56,18 +68,22 @@ public struct LocalFile: Hashable {
     public let name: String
     public let size: Int64
     public let modified: Int64
-    public init(path: String, name: String, size: Int64, modified: Int64) {
-        self.path = path; self.name = name; self.size = size; self.modified = modified
+    /// when the file was made on this disk (the download time); 0 when unknown
+    public let created: Int64
+    public init(path: String, name: String, size: Int64, modified: Int64, created: Int64 = 0) {
+        self.path = path; self.name = name; self.size = size; self.modified = modified; self.created = created
     }
 }
 
 /// The files of the download folder, looked up by the end of their name (`name-id7`) or by name and size.
 public struct LocalFileIndex {
+    public let files: [LocalFile]
     private var byID7: [String: [LocalFile]] = [:]
     private var byNameSize: [String: [LocalFile]] = [:]
     private var byName: [String: [LocalFile]] = [:]
 
     public init(files: [LocalFile]) {
+        self.files = files
         for file in files {
             let stem = file.name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? file.name
             // IMG_0001_abcdefg.HEIC and IMG_0001_abcdefg_HEVC.MOV: a part of exactly 7 characters is an id7
@@ -83,14 +99,15 @@ public struct LocalFileIndex {
     public init(directory: String) {
         var files: [LocalFile] = []
         let url = URL(fileURLWithPath: directory, isDirectory: true)
-        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey]
         if let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys,
                                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
             for case let item as URL in walker {
                 guard let values = try? item.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
                 files.append(LocalFile(path: item.path, name: item.lastPathComponent,
                                        size: Int64(values.fileSize ?? 0),
-                                       modified: Int64(values.contentModificationDate?.timeIntervalSince1970 ?? 0)))
+                                       modified: Int64(values.contentModificationDate?.timeIntervalSince1970 ?? 0),
+                                       created: Int64(values.creationDate?.timeIntervalSince1970 ?? 0)))
             }
         }
         self.init(files: files)

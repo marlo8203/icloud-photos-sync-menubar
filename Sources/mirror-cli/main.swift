@@ -14,6 +14,8 @@ var directory = NSHomeDirectory() + "/Pictures/iCloud"
 var useID7 = true
 var useLibrary = false
 var libraryJSON = ""
+var goneStatePath = ""
+var goneAt: Double? = nil
 var args = CommandLine.arguments.dropFirst()
 while let arg = args.popFirst() {
     switch arg {
@@ -22,6 +24,8 @@ while let arg = args.popFirst() {
     case "--no-id7": useID7 = false
     case "--library": useLibrary = true
     case "--library-json": libraryJSON = args.popFirst() ?? ""
+    case "--gone-state": goneStatePath = args.popFirst() ?? ""
+    case "--gone-at": goneAt = Double(args.popFirst() ?? "")
     default: print("unknown option \(arg)"); exit(2)
     }
 }
@@ -39,6 +43,23 @@ print("would move to the Trash / delete from Photos: \(plan.deletionPhotos.count
 for item in plan.deletions { print("  delete \(item.path)") }
 print("would hide in Photos: \(plan.hides.count) photo(s) (files stay)")
 for entry in plan.hides { print("  hide   \(entry.item.path)") }
+
+// photos that vanished from iCloud: needs the whole-library list in the listing (`helper --active`)
+if listing.activeComplete == true || !goneStatePath.isEmpty {
+    var state = GoneState()
+    if !goneStatePath.isEmpty, let raw = FileManager.default.contents(atPath: goneStatePath),
+       let decoded = try? JSONDecoder().decode(GoneState.self, from: raw) { state = decoded }
+    let at = goneAt ?? listing.generated ?? Date().timeIntervalSince1970
+    let counted = recordGoneRun(state: &state, listing: listing, files: index.files, now: at)
+    print("\nGone from iCloud (read only; nothing is saved):")
+    print(counted ? "  this run is complete (\(listing.activeCount ?? 0) active photos) and would be recorded"
+                  : "  this run changes nothing: \(listing.activeNote ?? listing.activeSkipped ?? "no complete whole-library list")")
+    let candidates = goneCandidates(state: state, files: index.files)
+    print("  would offer (delete from Photos + Trash): \(candidates.count)")
+    for c in candidates { print("    \(c.file.path)  because: \(c.reason) (absent in 2 complete runs a day apart)") }
+    let waiting = state.entries.filter { $0.value.absentRuns.count == 1 }.count
+    print("  absent once, waiting for a second run: \(waiting)")
+}
 
 // photos that have no file: matched against the Photos library
 guard useLibrary || !libraryJSON.isEmpty else { exit(0) }

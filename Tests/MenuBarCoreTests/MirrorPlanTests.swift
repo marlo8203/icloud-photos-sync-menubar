@@ -343,3 +343,125 @@ private let coolDown = ICloudListing(ok: false, error: "backoff", message: "The 
         #expect(fresh.unhides.count == 1)
     }
 }
+
+// MARK: - photos gone from iCloud entirely
+
+private func activeListing(active: [String], deleted: [ICloudAsset] = [], hidden: [ICloudAsset] = [], complete: Bool = true) -> ICloudListing {
+    var l = ICloudListing(ok: true, complete: true, deleted: deleted, hidden: hidden)
+    l.active = complete ? active : nil
+    l.activeComplete = complete
+    return l
+}
+
+private func goneFile(_ id7: String, created: Int64 = 100, in name: String = "IMG_7155") -> LocalFile {
+    LocalFile(path: "/d/\(name)_\(id7).HEIC", name: "\(name)_\(id7).HEIC", size: 10, modified: 5, created: created)
+}
+
+@Suite struct GoneTests {
+    let day: Double = 24 * 3600
+
+    @Test func nameParsing() {
+        #expect(goneID7(fileName: "IMG_7155_QVhLYnZ.HEIC") == "QVhLYnZ")
+        #expect(goneID7(fileName: "IMG_7155_QVhLYnZ.HEIC.xmp") == nil)  // a sidecar is not a photo
+        #expect(goneID7(fileName: "Screen_Capture.png") == nil)  // 7 letters, but not an id7 (no "Q")
+        #expect(goneID7(fileName: "IMG_7155.HEIC") == nil)
+        #expect(goneID7(fileName: "QVhLYnZ.HEIC") == nil)  // no "_" before it
+    }
+
+    @Test func absentInTwoCompleteRunsADayApartIsACandidate() {
+        var s = GoneState()
+        let f = [goneFile("QVhLYnZ")]
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000)
+        #expect(goneCandidates(state: s, files: f).isEmpty)  // once is not enough
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000 + day + 1)
+        #expect(goneCandidates(state: s, files: f).map(\.id7) == ["QVhLYnZ"])
+    }
+
+    @Test func twoRunsLessThanADayApartCountOnce() {
+        var s = GoneState()
+        let f = [goneFile("QVhLYnZ")]
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000)
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000 + 3600)
+        #expect(goneCandidates(state: s, files: f).isEmpty)
+    }
+
+    @Test func oneRunWhereItIsPresentResets() {
+        var s = GoneState()
+        let f = [goneFile("QVhLYnZ")]
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000)
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11", "QVhLYnZ"]), files: f, now: 1000 + day)
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000 + 2 * day + 10)
+        #expect(goneCandidates(state: s, files: f).isEmpty)  // one absence again, not two
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000 + 3 * day + 20)
+        #expect(goneCandidates(state: s, files: f).count == 1)
+    }
+
+    @Test func presentInDeletedOrHiddenIsPresent() {
+        var s = GoneState()
+        let f = [goneFile("QVhLYnZ")]
+        let d = ICloudAsset(id: "x", id7: "QVhLYnZ", name: "", size: 0, date: 0)
+        for i in 0..<3 {
+            recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"], deleted: [d]), files: f, now: 1000 + Double(i) * (day + 1))
+        }
+        #expect(goneCandidates(state: s, files: f).isEmpty)
+    }
+
+    @Test func partialOrIncompleteRunsChangeNothing() {
+        var s = GoneState()
+        let f = [goneFile("QVhLYnZ")]
+        #expect(!recordGoneRun(state: &s, listing: activeListing(active: [], complete: false), files: f, now: 1000))
+        #expect(!recordGoneRun(state: &s, listing: ICloudListing(ok: false, error: "unavailable"), files: f, now: 1000))
+        var noActive = ICloudListing(ok: true, complete: true, deleted: [], hidden: [])
+        noActive.activeSkipped = "last run was 3 hours ago"
+        #expect(!recordGoneRun(state: &s, listing: noActive, files: f, now: 1000))
+        #expect(s == GoneState())
+        // an empty "complete" active list is not believed either
+        #expect(!recordGoneRun(state: &s, listing: activeListing(active: []), files: f, now: 1000))
+    }
+
+    @Test func idCollisionMeansPresentNeverGone() {
+        // another iCloud photo has the same id7 as this file: the file looks present
+        var s = GoneState()
+        let f = [goneFile("QVhLYnZ")]
+        for i in 0..<3 {
+            recordGoneRun(state: &s, listing: activeListing(active: ["QVhLYnZ"]), files: f, now: 1000 + Double(i) * (day + 1))
+        }
+        #expect(goneCandidates(state: s, files: f).isEmpty)
+    }
+
+    @Test func aFileNeverSeenPresentNeedsToHaveBeenDownloadedBeforeTheFirstRun() {
+        var s = GoneState()
+        let old = goneFile("QOld001", created: 500)       // downloaded before the first run
+        let new = goneFile("QNew001", created: 5000, in: "IMG_1")  // arrived after it
+        let files = [old, new]
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: files, now: 1000)
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: files, now: 1000 + day + 1)
+        #expect(goneCandidates(state: s, files: files).map(\.id7) == ["QOld001"])
+    }
+
+    @Test func aFileSeenPresentOnceQualifiesWhateverItsAge() {
+        var s = GoneState()
+        let f = [goneFile("QNew001", created: 5000)]
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11", "QNew001"]), files: f, now: 1000)
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000 + day + 1)
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000 + 2 * day + 2)
+        #expect(goneCandidates(state: s, files: f).count == 1)
+    }
+
+    @Test func aRunWhereMostFilesAreAbsentCountsNoAbsence() {
+        var s = GoneState()
+        let files = (0..<12).map { goneFile(String(format: "QF%05d", $0), in: "IMG_\($0)") }
+        for i in 0..<3 {
+            recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: files, now: 1000 + Double(i) * (day + 1))
+        }
+        #expect(goneCandidates(state: s, files: files).isEmpty)
+    }
+
+    @Test func filesThatLeftTheDiskAreForgotten() {
+        var s = GoneState()
+        let f = [goneFile("QVhLYnZ")]
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: f, now: 1000)
+        recordGoneRun(state: &s, listing: activeListing(active: ["QOther11"]), files: [], now: 1000 + day + 1)
+        #expect(s.entries.isEmpty)
+    }
+}

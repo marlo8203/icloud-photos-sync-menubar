@@ -281,6 +281,35 @@ unhiding only applies to photos the app hid itself. A photo that also has a file
 `swift run mirror-cli --listing listing.json --library` prints this plan (and `--library-json` does it with a saved
 library list); it never asks for permission to read Photos.
 
+## Photos that vanished from iCloud
+
+A photo you delete **permanently** (from *Recently Deleted*, or *Delete All* there) is in no list of iCloud any more, so
+nothing above can see it. A fifth switch, **off** by default (*Offer to delete photos that are gone from iCloud
+entirely*), finds such photos by absence:
+
+- Once a day (the helper refuses to do it more often: `--active`, its own 20-hour guard and back-off) the helper reads
+  the **whole active library** and returns the id7 of every photo, together with *Recently Deleted* and *Hidden* from the
+  same run. The read is slow on purpose (pages one after the other, with pauses, no retries, saved session only).
+- The list is only used when the number of photos listed equals the number iCloud reports **before and after** reading.
+  iCloud sometimes counts more than it lists (icloudpd issues #1523, #1562, #1572); then the helper says
+  `active_complete: false`, gives no list and the run counts for nothing.
+- A downloaded file (`..._<id7>.<ext>`, the id7 starts with `Q`) is **absent** when its id7 is in none of the three
+  lists. It is offered only after it was absent in **two complete runs at least 20 hours apart**; one run where it is
+  present resets it, and a partial, failed or skipped run changes nothing. A run where more than half of the files
+  (at least 10) are absent counts no absence at all, because that points to a wrong list. A collision between two
+  id7 values can only make a photo look *present*, never gone.
+- A file that was never seen present counts only if it was downloaded before the first complete run (it came from
+  iCloud, so it was there once); a file that arrives later has to be seen present first.
+- Only for the main library (no *Library* setting) and the file match policy `name-id7`.
+- **Never automatic**: the review window lists the files with the reason *gone from iCloud, probably deleted
+  permanently*. *Apply* deletes the photo from Photos (macOS asks) and moves the file to the Trash; if you cancel the
+  macOS dialog the file stays. Audit lines `GONE-DELETE` in `deletions.log`; the observations are in
+  `gone-observations.json`.
+- The app does not use `icloudpd --auto-delete` for this.
+
+`swift run mirror-cli --listing docs/examples/gone-listing.json --directory docs/examples/files --gone-state
+docs/examples/gone-state.json` prints such a plan from saved files without touching anything.
+
 ## When something goes wrong
 
 The header only says *Sync problem*; the details are written to the log (*three dots, Open log*), where the app also
@@ -303,7 +332,7 @@ minutes.
 |---|---|
 | `~/Library/Logs/icloudpd-menubar/icloudpd.log` | `icloudpd` output and the app's own messages |
 | `~/Library/Logs/icloudpd-menubar/deletions.log` | audit log of dry runs, deletions and moves to the Trash |
-| `~/Library/Application Support/icloudpd-menubar/` | `activity.json` (history), `imported.json`, `deleted-from-icloud.json`, `mirrored-from-icloud.json`, `mirrored-hidden.json` (photos the app hid), `icloud-lists-state.json` (back-off of the helper), `photos-change-token.data` |
+| `~/Library/Application Support/icloudpd-menubar/` | `activity.json` (history), `imported.json`, `deleted-from-icloud.json`, `mirrored-from-icloud.json`, `mirrored-hidden.json` (photos the app hid), `gone-observations.json`, `icloud-lists-last.json` (last list), `icloud-lists-state.json` (back-off of the helper), `photos-change-token.data` |
 | `~/.pyicloud/` | the iCloud session, written by `icloudpd` |
 | macOS preferences, `com.marlo.icloudpd-menubar` | the settings |
 

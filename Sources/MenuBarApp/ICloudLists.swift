@@ -43,7 +43,7 @@ enum ICloudLists {
         return try? JSONDecoder().decode(ICloudListing.self, from: data)
     }
 
-    static func fetch(wantDeleted: Bool, wantHidden: Bool) async -> Answer {
+    static func fetch(wantDeleted: Bool, wantHidden: Bool, wantActive: Bool = false) async -> Answer {
         guard let script = scriptPath() else {
             return Answer(listing: ICloudListing(ok: false, error: "other", message: "helper/icloud_lists.py is missing from the app"),
                           exitCode: -1)
@@ -52,7 +52,8 @@ enum ICloudLists {
         var args = [script, "--username", d.string(forKey: Prefs.username) ?? "", "--state-file", stateFile()]
         if !wantDeleted { args.append("--no-deleted") }
         if !wantHidden { args.append("--no-hidden") }
-        let (code, text) = await Launcher.runPython(args: args, timeout: 300)
+        if wantActive { args.append("--active") }  // the helper reads the whole library at most once in 20 hours
+        let (code, text) = await Launcher.runPython(args: args, timeout: wantActive ? 3600 : 300)
         var listing = parseICloudListing(text)
         if code != 0 && listing.ok { listing = ICloudListing(ok: false, error: "other", message: "exit code \(code)") }
         return Answer(listing: listing, exitCode: code)

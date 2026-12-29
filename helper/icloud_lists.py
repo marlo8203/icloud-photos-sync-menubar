@@ -42,6 +42,8 @@ BACKOFF_MAX = 24 * 3600
 PAGE_SIZE = 100  # photos per request in pyicloud_ipd
 PAGE_PAUSE = 0.3  # seconds between two pages
 DEFAULT_MAX_ITEMS = 20000
+DEFAULT_ACTIVE_MIN_INTERVAL = 20 * 3600  # the whole library is read at most once in 20 hours
+DEFAULT_MAX_ACTIVE = 60000
 
 
 class HelperError(Exception):
@@ -81,46 +83,47 @@ def save_state(path: str | None, state: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def check_guard(state: Dict[str, Any], now: float, min_interval: float) -> None:
-    """Raises HelperError('backoff') when Apple must not be asked yet. No network is used for this."""
-    blocked_until = float(state.get("blocked_until", 0) or 0)
+def check_guard(state: Dict[str, Any], now: float, min_interval: float, prefix: str = "") -> None:
+    """Raises HelperError('backoff') when Apple must not be asked yet. No network is used for this.
+    `prefix` ("active_") selects the separate guard of the whole-library read."""
+    blocked_until = float(state.get(prefix + "blocked_until", 0) or 0)
     if blocked_until > now:
         wait = int(blocked_until - now)
         raise HelperError(
             "backoff",
             f"Not asking iCloud for {wait // 60} more minutes, after the last problem "
-            f"({state.get('last_error', 'unknown')}).",
+            f"({state.get(prefix + 'last_error', 'unknown')}).",
             EXIT_BACKOFF,
         )
-    last_run = float(state.get("last_run", 0) or 0)
+    last_run = float(state.get(prefix + "last_run", 0) or 0)
     if min_interval > 0 and now - last_run < min_interval:
         raise HelperError(
             "backoff",
-            f"The last run was {int(now - last_run)} seconds ago; not asking iCloud again so soon.",
+            f"The last {'whole-library ' if prefix else ''}run was {int(now - last_run)} seconds ago; not asking iCloud again so soon.",
             EXIT_BACKOFF,
         )
 
 
-def record_attempt(state: Dict[str, Any], now: float) -> None:
-    state["last_run"] = now
+def record_attempt(state: Dict[str, Any], now: float, prefix: str = "") -> None:
+    state[prefix + "last_run"] = now
 
 
-def record_success(state: Dict[str, Any]) -> None:
-    state["failures"] = 0
-    state["blocked_until"] = 0
-    state.pop("last_error", None)
+def record_success(state: Dict[str, Any], prefix: str = "") -> None:
+    state[prefix + "failures"] = 0
+    state[prefix + "blocked_until"] = 0
+    state.pop(prefix + "last_error", None)
 
 
-def record_failure(state: Dict[str, Any], now: float, error: HelperError) -> None:
+def record_failure(state: Dict[str, Any], now: float, error: HelperError, prefix: str = "") -> None:
     # a session that needs a new sign-in is not a sign that Apple is unhappy: the app asks the user to sign in
     # and the helper costs one request. Everything else backs off.
     if error.kind == "sign_in_needed":
-        state["last_error"] = error.kind
+        state[prefix + "last_error"] = error.kind
         return
-    failures = int(state.get("failures", 0) or 0) + 1
-    state["failures"] = failures
-    state["last_error"] = error.kind
-    state["blocked_until"] = now + min(BACKOFF_FIRST * (2 ** (failures - 1)), BACKOFF_MAX)
+    failures = int(state.get(prefix + "failures", 0) or 0) + 1
+    state[prefix + "failures"] = failures
+    state[prefix + "last_error"] = error.kind
+    state[prefix + "blocked_until"] = now + min(BACKOFF_FIRST * (2 ** (failures - 1)), BACKOFF_MAX)
 
 
 # ---- talking to iCloud -----------------------------------------------------------------------------------
@@ -191,6 +194,47 @@ def read_album(album: Iterable[Any], max_items: int, sleep: Callable[[float], No
     return items
 
 
+def read_active(album: Any, max_items: int, sleep: Callable[[float], None] = time.sleep) -> Dict[str, Any]:
+    """Reads the whole active library (no Hidden, no Recently Deleted) and keeps only the id7 of every photo.
+
+    `active_complete` is true only when the listing reached its end AND the number of photos listed equals the
+    number iCloud reports before and after reading. iCloud sometimes counts more than it lists (icloudpd issues
+    #1523, #1562, #1572): then the list is NOT given, because a photo missing from it would look deleted."""
+    result: Dict[str, Any] = {"active_complete": False}
+    try:
+        before = int(len(album))
+    except Exception as error:
+        raise classify(error)
+    ids: List[str] = []
+    try:
+        for asset in album:
+            if len(ids) >= max_items:
+                result["active_note"] = f"More than {max_items} photos; not reading further."
+                result["active_count"] = before
+                return result
+            ids.append(id7(asset.id))
+            if len(ids) % PAGE_SIZE == 0:
+                sleep(PAGE_PAUSE)
+        after = int(len(album))
+    except Exception as error:
+        err = classify(error)
+        if err.kind in ("unavailable", "connection", "sign_in_needed"):
+            raise err
+        result["active_note"] = err.message
+        result["active_count"] = before
+        return result
+    result["active_count"] = before
+    result["active_listed"] = len(ids)
+    if before != after:
+        result["active_note"] = f"The library changed while it was read ({before} then {after} photos)."
+    elif len(ids) != before:
+        result["active_note"] = f"iCloud counts {before} photos but listed {len(ids)}; not trusting the list."
+    else:
+        result["active"] = ids
+        result["active_complete"] = True
+    return result
+
+
 def classify(error: Exception) -> HelperError:
     """Turns any exception raised while reading into a HelperError."""
     if isinstance(error, HelperError):
@@ -207,7 +251,13 @@ def classify(error: Exception) -> HelperError:
 
 
 def collect(
-    photos: Any, want_deleted: bool, want_hidden: bool, max_items: int, sleep: Callable[[float], None] = time.sleep
+    photos: Any,
+    want_deleted: bool,
+    want_hidden: bool,
+    max_items: int,
+    sleep: Callable[[float], None] = time.sleep,
+    want_active: bool = False,
+    max_active: int = DEFAULT_MAX_ACTIVE,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {"version": VERSION, "ok": True, "complete": True, "generated": int(time.time())}
     try:
@@ -215,6 +265,8 @@ def collect(
             result["deleted"] = read_album(photos.recently_deleted, max_items, sleep)
         if want_hidden:
             result["hidden"] = read_album(photos.hidden, max_items, sleep)
+        if want_active:
+            result.update(read_active(photos.all, max_active, sleep))
     except Exception as error:  # nothing is reported from a list that was not read to its end
         raise classify(error)
     return result
@@ -226,10 +278,25 @@ def run(args: argparse.Namespace, now: float | None = None, photos_opener: Calla
     try:
         check_guard(state, now, args.min_interval)
         record_attempt(state, now)
+        # the whole-library read has its own, much slower guard; when it is not due, the other lists still run
+        want_active = False
+        active_skipped = ""
+        if getattr(args, "active", False):
+            try:
+                check_guard(state, now, getattr(args, "active_min_interval", DEFAULT_ACTIVE_MIN_INTERVAL), "active_")
+                record_attempt(state, now, "active_")
+                want_active = True
+            except HelperError as refused:
+                active_skipped = refused.message
         save_state(args.state_file, state)  # counted before asking, so a crash does not allow a rapid retry
         photos = photos_opener(args.username, os.path.expanduser(args.cookie_directory))
-        result = collect(photos, not args.no_deleted, not args.no_hidden, args.max_items)
+        result = collect(photos, not args.no_deleted, not args.no_hidden, args.max_items,
+                         want_active=want_active, max_active=getattr(args, "max_active", DEFAULT_MAX_ACTIVE))
+        if active_skipped:
+            result["active_skipped"] = active_skipped
         record_success(state)
+        if want_active:
+            record_success(state, "active_")
         save_state(args.state_file, state)
         print(json.dumps(result))
         return EXIT_OK
@@ -237,6 +304,8 @@ def run(args: argparse.Namespace, now: float | None = None, photos_opener: Calla
         error = classify(raw)
         if error.kind != "backoff":  # a local refusal is not a new problem
             record_failure(state, now, error)
+            if state.get("active_last_run") == now:
+                record_failure(state, now, error, "active_")
             save_state(args.state_file, state)
         print(json.dumps({"version": VERSION, "ok": False, "error": error.kind, "message": error.message}))
         return error.exit_code
@@ -249,6 +318,10 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--state-file", help="remembers the last run and back-off, so Apple is not asked too often")
     parser.add_argument("--min-interval", type=float, default=DEFAULT_MIN_INTERVAL)
     parser.add_argument("--max-items", type=int, default=DEFAULT_MAX_ITEMS)
+    parser.add_argument("--active", action="store_true",
+                        help="also read the whole active library (id7 of every photo), at most once per --active-min-interval")
+    parser.add_argument("--active-min-interval", type=float, default=DEFAULT_ACTIVE_MIN_INTERVAL)
+    parser.add_argument("--max-active", type=int, default=DEFAULT_MAX_ACTIVE)
     parser.add_argument("--no-deleted", action="store_true")
     parser.add_argument("--no-hidden", action="store_true")
     return parser.parse_args(argv)

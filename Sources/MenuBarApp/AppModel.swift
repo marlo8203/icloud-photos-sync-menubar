@@ -39,6 +39,8 @@ final class AppModel: ObservableObject {
     /// photos that are only in the Photos library (no file in the download folder): always wait for the user
     @Published private(set) var pendingLibrary = LibraryPlan()
     @Published private(set) var libraryStatus = ""
+    /// files of photos that vanished from iCloud: always wait for the user
+    @Published private(set) var pendingGone: [GoneCandidate] = []
     @Published private(set) var exportStatus = ""
     /// the sign-in (password and code in the browser) is shared by the menu, notifications and the settings
     let account = AccountModel()
@@ -62,6 +64,8 @@ final class AppModel: ObservableObject {
     private var mirrorBookkeeping = AppModel.loadBookkeeping()
     private var mirrorProblem = false
     private var libraryOffered = ""
+    private var goneState = AppModel.loadGoneState()
+    private var goneOffered = ""
     private var lastPendingSignature = ""
     private var deletedFromICloud: Set<String> = AppModel.loadDeletedFromICloud()
     private let notificationDelegate = NotificationDelegate()
@@ -830,12 +834,17 @@ final class AppModel: ObservableObject {
         let d = UserDefaults.standard
         let wantDeleted = d.bool(forKey: Prefs.mirrorDisk) || d.bool(forKey: Prefs.mirrorPhotos)
         let wantHidden = d.bool(forKey: Prefs.mirrorHidden)
-        guard wantDeleted || wantHidden, !mirroring, !needsSignIn else { return }
+        let wantGone = d.bool(forKey: Prefs.mirrorGone)
+        guard wantDeleted || wantHidden || wantGone, !mirroring, !needsSignIn else { return }
         mirroring = true
         defer { mirroring = false }
 
         // both lists every time: a photo that is hidden and deleted is a deletion
-        let answer = await ICloudLists.fetch(wantDeleted: true, wantHidden: true)
+        // the whole active library is only needed (and only read, once in 20 hours) for the "gone from iCloud" switch;
+        // not for another library (--library), and only when files carry the id (name-id7)
+        let goneUsable = wantGone && (d.string(forKey: Prefs.library) ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+            && (d.string(forKey: Prefs.fileMatchPolicy) ?? "") == "name-id7"
+        let answer = await ICloudLists.fetch(wantDeleted: true, wantHidden: true, wantActive: goneUsable)
         if answer.listing.isUsable { ICloudLists.saveListing(answer.listing) }
         let resolved = resolveListing(answer: answer.listing, saved: ICloudLists.loadListing())
         let fresh: Bool
@@ -870,6 +879,7 @@ final class AppModel: ObservableObject {
         mirroredPaths.formIntersection(plan.deletedPaths)  // forget files that are gone
         mirrorBookkeeping = plan.bookkeeping
         saveBookkeeping()
+        if goneUsable { gonePass(listing, fresh: fresh, files: index.files) } else { pendingGone = [] }
         if d.bool(forKey: Prefs.mirrorLibrary) { await libraryPass(listing, filePlan: plan, observe: fresh) }
         guard !plan.isEmpty else { pendingMirror = MirrorPlan(); return }
 
@@ -878,6 +888,72 @@ final class AppModel: ObservableObject {
         } else {
             await performMirror(plan)
         }
+    }
+
+    // MARK: - Photos that vanished from iCloud entirely: never automatic
+
+    private static func loadGoneState() -> GoneState {
+        guard let data = try? Data(contentsOf: supportFile("gone-observations.json")),
+              let state = try? JSONDecoder().decode(GoneState.self, from: data) else { return GoneState() }
+        return state
+    }
+
+    private func saveGoneState() {
+        if let data = try? JSONEncoder().encode(goneState) { try? data.write(to: AppModel.supportFile("gone-observations.json")) }
+    }
+
+    /// A photo that is in no list of iCloud (not active, not Recently Deleted, not Hidden) in two complete runs a day
+    /// apart is offered; the user confirms the list every time. Only fresh, complete runs count.
+    private func gonePass(_ listing: ICloudListing, fresh: Bool, files: [LocalFile]) {
+        if fresh {
+            if recordGoneRun(state: &goneState, listing: listing, files: files, now: Date().timeIntervalSince1970) {
+                saveGoneState()
+                AppLog.write("info: looked for photos gone from iCloud (\(listing.activeCount ?? 0) photos in the library)")
+            } else if let note = listing.activeNote {
+                AppLog.write("info: photos gone from iCloud: the library list is not trusted this time (\(note))")
+            }
+        }
+        pendingGone = goneCandidates(state: goneState, files: files)
+        guard !pendingGone.isEmpty else { goneOffered = ""; return }
+        let signature = pendingGone.map(\.id7).sorted().joined(separator: ",")
+        guard signature != goneOffered else { return }
+        goneOffered = signature
+        AppLog.write("waiting for confirmation: \(pendingGone.count) photo(s) gone from iCloud")
+        notify("Photos Sync: \(pendingGone.count) photos are gone from iCloud",
+               "They are in no list of iCloud any more, probably deleted permanently. Open the menu to review them; nothing is deleted before you confirm.")
+    }
+
+    private func performGone() async {
+        guard !mirroring else { return }
+        mirroring = true
+        defer { mirroring = false }
+        let items = pendingGone.map(\.item).filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !items.isEmpty else { pendingGone = []; return }
+        appendAudit(mode: "GONE-DELETE", items: items)
+        switch await PhotosDelete.delete(items) {  // macOS asks for its own confirmation
+        case .deleted(let count, let notInPhotos, let deleted):
+            AppLog.write("gone from iCloud: deleted \(count) photo(s) from Photos (\(notInPhotos) were not in Photos)")
+            recordEvents(.deletedPhotos, deleted)
+        case .cancelled:
+            AppLog.write("deleting from Photos was cancelled in the system dialog; the files stay")
+            libraryStatus = "Photos: cancelled"
+            return
+        case .denied:
+            libraryStatus = "Not allowed to change Photos."
+            return
+        case .failed(let message):
+            AppLog.write("problem: deleting from Photos failed. \(message)")
+            libraryStatus = "Deleting from Photos failed, see the log."
+            return
+        }
+        let result = Deletion.moveToTrash(items)
+        AppLog.write("gone from iCloud: moved \(result.moved) file(s) to the Trash. \(result.failures.joined(separator: "; "))")
+        recordEvents(.trashedDisk, result.items)
+        for candidate in pendingGone where items.contains(where: { $0.path == candidate.file.path }) { goneState.entries[candidate.id7] = nil }
+        saveGoneState()
+        pendingGone = []
+        goneOffered = ""
+        libraryStatus = "\(result.moved) gone from iCloud: deleted from Photos, moved to the Trash at " + Date().formatted(date: .omitted, time: .shortened)
     }
 
     // MARK: - Photos that exist only in the Photos library: never automatic
@@ -914,13 +990,17 @@ final class AppModel: ObservableObject {
     }
 
     func dismissLibraryPlan() {
-        AppLog.write("changes to photos that are only in Photos skipped by the user")
+        AppLog.write("changes to photos that are only in Photos / gone from iCloud skipped by the user")
         pendingLibrary = LibraryPlan()
+        pendingGone = []
     }
 
     /// The user confirmed the list in the review window. iCloud is not asked again; a list older than two hours is dropped.
     func applyLibraryPlan() {
-        runSerialized { await self.performLibraryPlan() }
+        runSerialized {
+            if !self.pendingLibrary.isEmpty { await self.performLibraryPlan() }
+            if !self.pendingGone.isEmpty { await self.performGone() }
+        }
     }
 
     private func performLibraryPlan() async {

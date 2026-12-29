@@ -12,7 +12,7 @@ struct LibraryReviewView: View {
             Text("Photos that are only in Photos").font(.headline)
             Text("These photos have no file in the download folder. They match a photo of iCloud's Recently Deleted or Hidden by original file name, size and date. Nothing is changed until you confirm; macOS asks once more before it deletes.")
                 .font(.callout).foregroundStyle(.secondary)
-            if plan.isEmpty {
+            if plan.isEmpty && app.pendingGone.isEmpty {
                 Text("Nothing waits.").foregroundStyle(.secondary)
             }
             List {
@@ -26,6 +26,11 @@ struct LibraryReviewView: View {
                         ForEach(plan.hides, id: \.library.localId) { row($0.library.displayName, $0.reason) }
                     }
                 }
+                if !app.pendingGone.isEmpty {
+                    Section("Gone from iCloud: delete from Photos and move the file to the Trash (\(app.pendingGone.count))") {
+                        ForEach(app.pendingGone, id: \.id7) { row($0.file.name, $0.reason) }
+                    }
+                }
                 if !plan.unhides.isEmpty {
                     Section("Unhide in Photos (\(plan.unhides.count))") {
                         ForEach(plan.unhides, id: \.localId) { row($0.name, "no longer hidden in iCloud (twice in a row); the app hid it") }
@@ -36,9 +41,9 @@ struct LibraryReviewView: View {
             HStack {
                 Text("Skipped as unclear: \(plan.ambiguous + plan.partial)").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Not now") { app.dismissLibraryPlan() }.disabled(plan.isEmpty)
-                Button("Apply \(plan.count) changes") { app.applyLibraryPlan() }
-                    .keyboardShortcut(.defaultAction).disabled(plan.isEmpty)
+                Button("Not now") { app.dismissLibraryPlan() }.disabled(plan.isEmpty && app.pendingGone.isEmpty)
+                Button("Apply \(plan.count + app.pendingGone.count) changes") { app.applyLibraryPlan() }
+                    .keyboardShortcut(.defaultAction).disabled(plan.isEmpty && app.pendingGone.isEmpty)
             }
             if !app.libraryStatus.isEmpty { Text(app.libraryStatus).font(.callout).foregroundStyle(.secondary) }
         }

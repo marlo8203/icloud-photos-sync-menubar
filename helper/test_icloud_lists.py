@@ -41,6 +41,35 @@ class FakePhotos:
         return object.__getattribute__(self, key)
 
 
+class FakeAll:
+    """The active album: iterable, with a count that can lie."""
+
+    def __init__(self, ids, counts=None, fail_after=None, fail=None):
+        self.ids = list(ids)
+        self.counts = list(counts) if counts else None
+        self.calls = 0
+        self.fail_after = fail_after
+        self.fail = fail
+
+    def __len__(self):
+        self.calls += 1
+        if self.counts:
+            return self.counts[min(self.calls - 1, len(self.counts) - 1)]
+        return len(self.ids)
+
+    def __iter__(self):
+        for i, asset_id in enumerate(self.ids):
+            if self.fail_after is not None and i >= self.fail_after:
+                raise self.fail
+            yield FakeAsset(asset_id)
+
+
+class FakePhotosAll(FakePhotos):
+    def __init__(self, all_album, **kw):
+        super().__init__(**kw)
+        self.all = all_album
+
+
 class Id7Tests(unittest.TestCase):
     def test_id7_is_first_seven_characters_of_base64_of_the_id(self):
         self.assertEqual(h.id7("AbCd"), "QWJDZA=")  # same as icloudpd: base64 of the id text, cut at 7
@@ -80,6 +109,95 @@ class CollectTests(unittest.TestCase):
         with self.assertRaises(h.HelperError) as ctx:
             h.collect(FakePhotos(fail=PyiCloudServiceUnavailableException("x")), True, True, 10)
         self.assertEqual(ctx.exception.kind, "unavailable")
+
+
+class ActiveTests(unittest.TestCase):
+    def test_complete_when_listed_equals_count_before_and_after(self):
+        r = h.collect(FakePhotosAll(FakeAll(["A1", "A2", "A3"])), True, True, 100, sleep=lambda _: None, want_active=True)
+        self.assertTrue(r["active_complete"])
+        self.assertEqual(r["active"], [h.id7(x) for x in ("A1", "A2", "A3")])
+        self.assertEqual(r["active_count"], 3)
+
+    def test_count_larger_than_listed_is_refused(self):
+        r = h.collect(FakePhotosAll(FakeAll(["A1", "A2"], counts=[3, 3])), True, True, 100, sleep=lambda _: None, want_active=True)
+        self.assertFalse(r["active_complete"])
+        self.assertNotIn("active", r)
+        self.assertIn("not trusting", r["active_note"])
+
+    def test_library_that_changes_while_read_is_refused(self):
+        r = h.collect(FakePhotosAll(FakeAll(["A1", "A2"], counts=[2, 3])), True, True, 100, sleep=lambda _: None, want_active=True)
+        self.assertFalse(r["active_complete"])
+        self.assertNotIn("active", r)
+
+    def test_a_list_that_stops_halfway_is_incomplete(self):
+        album = FakeAll(["A1", "A2", "A3"], fail_after=1, fail=ValueError("bad page"))
+        r = h.collect(FakePhotosAll(album), True, True, 100, sleep=lambda _: None, want_active=True)
+        self.assertFalse(r["active_complete"])
+        self.assertNotIn("active", r)
+
+    def test_503_while_reading_stops_the_run(self):
+        class PyiCloudServiceUnavailableException(Exception):
+            pass
+
+        album = FakeAll(["A1", "A2"], fail_after=1, fail=PyiCloudServiceUnavailableException("x"))
+        with self.assertRaises(h.HelperError) as ctx:
+            h.collect(FakePhotosAll(album), True, True, 100, sleep=lambda _: None, want_active=True)
+        self.assertEqual(ctx.exception.kind, "unavailable")
+
+    def test_too_long_library_is_incomplete(self):
+        r = h.collect(FakePhotosAll(FakeAll([f"A{i}" for i in range(10)])), False, False, 100, sleep=lambda _: None,
+                      want_active=True, max_active=5)
+        self.assertFalse(r["active_complete"])
+
+    def test_not_asked_unless_wanted(self):
+        r = h.collect(FakePhotosAll(FakeAll(["A1"])), True, True, 100, sleep=lambda _: None)
+        self.assertNotIn("active_complete", r)
+
+    def test_pauses_between_pages(self):
+        pauses = []
+        h.collect(FakePhotosAll(FakeAll([f"A{i}" for i in range(250)])), False, False, 100, sleep=pauses.append, want_active=True)
+        self.assertEqual(len(pauses), 2)
+
+
+class ActiveRunTests(unittest.TestCase):
+    def args(self, state_file, **kw):
+        base = dict(username="a@b.c", cookie_directory="~/x", state_file=state_file, min_interval=300, max_items=100,
+                    no_deleted=False, no_hidden=False, active=True, active_min_interval=72000, max_active=1000)
+        base.update(kw)
+        return type("A", (), base)()
+
+    def go(self, state_file, now, album=None):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = h.run(self.args(state_file), now=now,
+                         photos_opener=lambda *a: FakePhotosAll(album or FakeAll(["A1"]), deleted=[FakeAsset("D1")]))
+        return code, json.loads(out.getvalue())
+
+    def test_whole_library_is_read_once_in_20_hours_but_the_other_lists_still_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            sf = os.path.join(d, "s.json")
+            code, first = self.go(sf, 100_000)
+            self.assertTrue(first["active_complete"])
+            code, second = self.go(sf, 100_000 + 400)  # past the 5 minutes, far from 20 hours
+            self.assertEqual(code, 0)
+            self.assertIn("deleted", second)
+            self.assertNotIn("active_complete", second)
+            self.assertIn("whole-library", second["active_skipped"])
+            code, third = self.go(sf, 100_000 + 72_100)
+            self.assertTrue(third["active_complete"])
+
+    def test_a_failure_while_reading_blocks_the_whole_library_read_for_an_hour(self):
+        with tempfile.TemporaryDirectory() as d:
+            sf = os.path.join(d, "s.json")
+
+            def failing(*a):
+                raise h.HelperError("unavailable", "503")
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                h.run(self.args(sf), now=200_000, photos_opener=failing)
+            state = json.load(open(sf))
+            self.assertEqual(state["active_blocked_until"], 200_000 + 3600)
 
 
 class GuardTests(unittest.TestCase):

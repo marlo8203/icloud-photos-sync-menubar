@@ -107,8 +107,8 @@ struct PanelView: View {
                 PanelButton(title: "\(model.pendingMirror.photoCount) iCloud changes wait…",
                             icon: "exclamationmark.triangle") { model.confirmMirrorInteractively() }
             }
-            if !model.pendingLibrary.isEmpty {
-                PanelButton(title: "\(model.pendingLibrary.count) photos in Photos wait for you…",
+            if !model.pendingLibrary.isEmpty || !model.pendingGone.isEmpty {
+                PanelButton(title: "\(model.pendingLibrary.count + model.pendingGone.count) photos in Photos wait for you…",
                             icon: "exclamationmark.triangle") { show("library") }
             }
             if model.needsInput {
