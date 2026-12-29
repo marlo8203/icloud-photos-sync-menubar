@@ -259,3 +259,87 @@ private func lib(_ id: String, _ name: String, size: Int64? = 100, created: Int6
         #expect(book.absentOnce == ["x"] && book.libraryHidden.isEmpty)
     }
 }
+
+// MARK: - cool-down of the helper
+
+private func saved(age: TimeInterval, now: Date, deleted: [ICloudAsset] = [], hidden: [ICloudAsset] = []) -> ICloudListing {
+    ICloudListing(ok: true, complete: true, deleted: deleted, hidden: hidden, generated: now.timeIntervalSince1970 - age)
+}
+
+private let coolDown = ICloudListing(ok: false, error: "backoff", message: "The last run was 29 seconds ago; not asking iCloud again so soon.")
+
+@Suite struct CoolDownTests {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    @Test func coolDownWithoutASavedListIsSkippedAndNoFailure() {
+        let r = resolveListing(answer: coolDown, saved: nil, now: now)
+        #expect(r.listing == nil)
+        if case .skipped = r.source {} else { Issue.record("expected skipped, got \(r.source)") }
+    }
+
+    @Test func coolDownUsesTheSavedListWhenYoungerThanTwoHours() {
+        let s = saved(age: 600, now: now)
+        let r = resolveListing(answer: coolDown, saved: s, now: now)
+        #expect(r.source == .saved(ageSeconds: 600))
+        #expect(r.listing?.isUsable == true)
+    }
+
+    @Test func aSavedListOlderThanTwoHoursIsNotUsed() {
+        let r = resolveListing(answer: coolDown, saved: saved(age: 7300, now: now), now: now)
+        #expect(r.listing == nil)
+        if case .skipped = r.source {} else { Issue.record("expected skipped") }
+    }
+
+    @Test func aRealFailureIsAFailureAndNeverUsesTheSavedList() {
+        let r = resolveListing(answer: ICloudListing(ok: false, error: "unavailable", message: "503"), saved: saved(age: 10, now: now), now: now)
+        #expect(r.listing == nil)
+        #expect(r.source == .failed(message: "503", needsSignIn: false))
+        let s = resolveListing(answer: ICloudListing(ok: false, error: "sign_in_needed", message: "x"), saved: nil, now: now)
+        #expect(s.source == .failed(message: "x", needsSignIn: true))
+    }
+
+    @Test func aFreshAnswerWins() {
+        let fresh = saved(age: 0, now: now)
+        #expect(resolveListing(answer: fresh, saved: saved(age: 5000, now: now), now: now).source == .fresh)
+    }
+
+    /// A switch turned on after the last run: the saved list (both lists were read) gives the plan without iCloud.
+    @Test func aSwitchTurnedOnLaterTakesEffectFromTheSavedList() {
+        let a = asset("HHHH2222")
+        let f = file("IMG_2_\(a.id7).HEIC")
+        let s = saved(age: 120, now: now, hidden: [a])
+        let r = resolveListing(answer: coolDown, saved: s, now: now)
+        let before = plan(r.listing!, [f], hidden: false)
+        #expect(before.hides.isEmpty)
+        let after = plan(r.listing!, [f], hidden: true)  // the switch is on now
+        #expect(after.hides.map(\.id7) == [a.id7])
+    }
+
+    /// Sync now right after a skip: the same saved list gives the same plan again.
+    @Test func syncNowAfterASkipRunsThePlanFromTheSavedListAgain() {
+        let a = asset("AAAA1111")
+        let f = file("IMG_1_\(a.id7).HEIC")
+        let s = saved(age: 30, now: now, deleted: [a])
+        let first = resolveListing(answer: coolDown, saved: s, now: now)
+        let second = resolveListing(answer: coolDown, saved: s, now: now.addingTimeInterval(60))
+        #expect(plan(first.listing!, [f]).deletions.count == 1)
+        #expect(plan(second.listing!, [f]).deletions.count == 1)
+    }
+
+    /// The same saved list seen twice is still one observation: it must never unhide.
+    @Test func aSavedListNeverCountsAsASecondAbsence() {
+        let a = asset("AAAA1111")
+        let f = file("IMG_1_\(a.id7).HEIC")
+        var book = MirrorBookkeeping()
+        book.markHidden([(a.id7, TrashCandidate(name: f.name, size: 100, createdUnix: 1, trashedUnix: 0, path: f.path))])
+        book.absentOnce = [a.id7]
+        let empty = saved(age: 60, now: now)
+        let p = makeMirrorPlan(listing: empty, files: LocalFileIndex(files: [f]), useID7: true, alreadyMirrored: [],
+                               bookkeeping: book, mirrorDeleted: true, mirrorHidden: true, observe: false)
+        #expect(p.unhides.isEmpty)
+        #expect(p.bookkeeping.absentOnce == [a.id7])
+        let fresh = makeMirrorPlan(listing: empty, files: LocalFileIndex(files: [f]), useID7: true, alreadyMirrored: [],
+                                   bookkeeping: book, mirrorDeleted: true, mirrorHidden: true)
+        #expect(fresh.unhides.count == 1)
+    }
+}

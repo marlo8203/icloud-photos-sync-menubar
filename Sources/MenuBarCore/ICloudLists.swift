@@ -20,13 +20,16 @@ public struct ICloudListing: Codable {
     public var version: Int?
     public var ok: Bool
     public var complete: Bool?
+    /// when the helper read the lists (Unix time)
+    public var generated: Double?
     public var error: String?
     public var message: String?
     public var deleted: [ICloudAsset]?
     public var hidden: [ICloudAsset]?
 
     public init(ok: Bool, complete: Bool? = nil, error: String? = nil, message: String? = nil,
-                deleted: [ICloudAsset]? = nil, hidden: [ICloudAsset]? = nil) {
+                deleted: [ICloudAsset]? = nil, hidden: [ICloudAsset]? = nil, generated: Double? = nil) {
+        self.generated = generated
         self.ok = ok; self.complete = complete; self.error = error; self.message = message
         self.deleted = deleted; self.hidden = hidden
     }
@@ -118,4 +121,33 @@ func cleanedFileName(_ name: String) -> String {
     var result = name
     for character in "<>:\"/\\|?*\0" { result = result.replacingOccurrences(of: String(character), with: "_") }
     return result
+}
+
+/// How a pass gets its lists.
+public enum ListingSource: Equatable {
+    /// iCloud was asked just now
+    case fresh
+    /// the helper declined to ask again (cool-down or back-off); the list of an earlier run is used
+    case saved(ageSeconds: Int)
+    /// the helper declined and there is no usable earlier list: nothing to do, and not a problem
+    case skipped(message: String)
+    case failed(message: String, needsSignIn: Bool)
+}
+
+/// A list of an earlier run may be used for this long (the confirmation of a waiting plan uses the same limit).
+public let savedListingMaxAge: TimeInterval = 2 * 3600
+
+/// Chooses the list for a pass. A refusal of the helper to ask again so soon is normal and no failure: the list
+/// of the last successful run is used when it is younger than two hours, so that a switch turned on after that run
+/// takes effect without another request to iCloud.
+public func resolveListing(answer: ICloudListing, saved: ICloudListing?, now: Date = Date()) -> (listing: ICloudListing?, source: ListingSource) {
+    if answer.isUsable { return (answer, .fresh) }
+    if answer.error == "backoff" {
+        if let saved, saved.isUsable, let generated = saved.generated {
+            let age = now.timeIntervalSince1970 - generated
+            if age >= 0, age < savedListingMaxAge { return (saved, .saved(ageSeconds: Int(age))) }
+        }
+        return (nil, .skipped(message: answer.message ?? "not asking iCloud again yet"))
+    }
+    return (nil, .failed(message: answer.message ?? answer.error ?? "unknown problem", needsSignIn: answer.error == "sign_in_needed"))
 }

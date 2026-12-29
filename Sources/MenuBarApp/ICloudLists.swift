@@ -31,6 +31,18 @@ enum ICloudLists {
         return dir.appendingPathComponent("icloud-lists-state.json").path
     }
 
+    private static var listingFile: URL { URL(fileURLWithPath: stateFile()).deletingLastPathComponent().appendingPathComponent("icloud-lists-last.json") }
+
+    /// The last list that was read to its end, for the passes in which the helper does not ask iCloud again.
+    static func saveListing(_ listing: ICloudListing) {
+        if let data = try? JSONEncoder().encode(listing) { try? data.write(to: listingFile) }
+    }
+
+    static func loadListing() -> ICloudListing? {
+        guard let data = try? Data(contentsOf: listingFile) else { return nil }
+        return try? JSONDecoder().decode(ICloudListing.self, from: data)
+    }
+
     static func fetch(wantDeleted: Bool, wantHidden: Bool) async -> Answer {
         guard let script = scriptPath() else {
             return Answer(listing: ICloudListing(ok: false, error: "other", message: "helper/icloud_lists.py is missing from the app"),

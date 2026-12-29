@@ -83,7 +83,8 @@ public func makeMirrorPlan(
     alreadyMirrored: Set<String>,
     bookkeeping: MirrorBookkeeping,
     mirrorDeleted: Bool,
-    mirrorHidden: Bool
+    mirrorHidden: Bool,
+    observe: Bool = true
 ) -> MirrorPlan {
     var plan = MirrorPlan()
     plan.bookkeeping = bookkeeping
@@ -121,13 +122,15 @@ public func makeMirrorPlan(
                 absent.remove(id7)
             } else if hiddenIDs.contains(id7) {
                 absent.remove(id7)  // still hidden
+            } else if !observe {
+                continue  // a saved list is the same observation again: it counts for nothing
             } else if bookkeeping.absentOnce.contains(id7) {
                 plan.unhides.append((id7, item))  // second pass in a row without it
             } else {
                 absent.insert(id7)
             }
         }
-        plan.bookkeeping.absentOnce = absent.intersection(plan.bookkeeping.hiddenByApp.keys)
+        plan.bookkeeping.absentOnce = observe ? absent.intersection(plan.bookkeeping.hiddenByApp.keys) : bookkeeping.absentOnce.intersection(plan.bookkeeping.hiddenByApp.keys)
     }
     plan.unhides.sort { $0.id7 < $1.id7 }
     plan.hides.sort { $0.id7 < $1.id7 }

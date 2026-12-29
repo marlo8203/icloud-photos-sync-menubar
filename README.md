@@ -236,6 +236,10 @@ gentle with Apple's servers:
   minutes. It makes no retries. After any error (HTTP 503, network, API) it refuses for an hour, doubling up to 24 hours
   while the errors go on (`icloud-lists-state.json`).
 - A list is only used when it was read to its end. A garbled or partial answer changes nothing.
+- A refusal to ask again so soon is normal, not a problem: the log gets an `info:` line and the pass uses the list of the
+  last successful run when it is younger than two hours (`icloud-lists-last.json`), so a switch you turn on later, or
+  *Sync now* right after a pass, works without another request. A saved list never counts as a second absence for
+  unhiding.
 
 Photos are matched to the downloaded files by the end of the file name: with `--file-match-policy name-id7` (Settings,
 Download) the name ends with the first 7 characters of the base64 of the iCloud id, which is exact. With another

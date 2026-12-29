@@ -836,31 +836,41 @@ final class AppModel: ObservableObject {
 
         // both lists every time: a photo that is hidden and deleted is a deletion
         let answer = await ICloudLists.fetch(wantDeleted: true, wantHidden: true)
-        guard answer.listing.isUsable else {
-            if answer.needsSignIn {
+        if answer.listing.isUsable { ICloudLists.saveListing(answer.listing) }
+        let resolved = resolveListing(answer: answer.listing, saved: ICloudLists.loadListing())
+        let fresh: Bool
+        switch resolved.source {
+        case .fresh:
+            fresh = true
+        case .saved(let age):
+            AppLog.write("info: iCloud is not asked again yet (\(answer.text)); using the list from \(age) s ago")
+            fresh = false
+        case .skipped(let message):
+            AppLog.write("info: skipped, \(message)")  // normal, no problem state
+            return
+        case .failed(let message, let needsSignIn):
+            if needsSignIn {
                 AppLog.write("checking what was deleted or hidden in iCloud needs a new sign-in")
             } else {
-                AppLog.write("problem: checking what was deleted or hidden in iCloud failed. \(answer.text.suffix(300))")
+                AppLog.write("problem: checking what was deleted or hidden in iCloud failed. \(message.suffix(300))")
             }
-            if answer.listing.error != "backoff" {
-                mirrorProblem = true
-                mirrorStatus = answer.needsSignIn ? "Sign in to iCloud again to check deletions."
-                    : "Checking iCloud failed, see the log."
-            }
+            mirrorProblem = true
+            mirrorStatus = needsSignIn ? "Sign in to iCloud again to check deletions." : "Checking iCloud failed, see the log."
             return
         }
+        guard let listing = resolved.listing else { return }
         let directory = d.string(forKey: Prefs.directory) ?? ""
         let index = await Task.detached { LocalFileIndex(directory: directory) }.value
         let useID7 = (d.string(forKey: Prefs.fileMatchPolicy) ?? "") == "name-id7"
         let plan = makeMirrorPlan(
-            listing: answer.listing, files: index, useID7: useID7, alreadyMirrored: mirroredPaths,
+            listing: listing, files: index, useID7: useID7, alreadyMirrored: mirroredPaths,
             bookkeeping: mirrorBookkeeping, mirrorDeleted: d.bool(forKey: Prefs.mirrorDisk) || d.bool(forKey: Prefs.mirrorPhotos),
-            mirrorHidden: wantHidden)
+            mirrorHidden: wantHidden, observe: fresh)
         if mirrorProblem { mirrorStatus = ""; mirrorProblem = false }
         mirroredPaths.formIntersection(plan.deletedPaths)  // forget files that are gone
         mirrorBookkeeping = plan.bookkeeping
         saveBookkeeping()
-        if d.bool(forKey: Prefs.mirrorLibrary) { await libraryPass(answer.listing, filePlan: plan) }
+        if d.bool(forKey: Prefs.mirrorLibrary) { await libraryPass(listing, filePlan: plan, observe: fresh) }
         guard !plan.isEmpty else { pendingMirror = MirrorPlan(); return }
 
         if d.bool(forKey: Prefs.confirmLargeDeletes), plan.photoCount > d.integer(forKey: Prefs.confirmThreshold) {
@@ -874,7 +884,7 @@ final class AppModel: ObservableObject {
 
     /// Matches the iCloud lists with the library itself (name, size and date; read only) for photos that have no
     /// file in the download folder. Whatever matches is only offered: the user confirms the list every time.
-    private func libraryPass(_ listing: ICloudListing, filePlan: MirrorPlan) async {
+    private func libraryPass(_ listing: ICloudListing, filePlan: MirrorPlan, observe: Bool) async {
         let d = UserDefaults.standard
         guard await PHPhotoLibrary.requestAuthorization(for: .readWrite) == .authorized else {
             libraryStatus = "Not allowed to read Photos."
@@ -885,7 +895,7 @@ final class AppModel: ObservableObject {
         let plan = makeLibraryPlan(
             listing: listing, library: library, handledID7: filePlan.handledID7, handledNames: filePlan.handledNames,
             bookkeeping: mirrorBookkeeping, mirrorDeleted: d.bool(forKey: Prefs.mirrorPhotos),  // these photos have no file: only Photos is meant
-            mirrorHidden: d.bool(forKey: Prefs.mirrorHidden))
+            mirrorHidden: d.bool(forKey: Prefs.mirrorHidden), observe: observe)
         mirrorBookkeeping = plan.bookkeeping
         saveBookkeeping()
         pendingLibrary = plan

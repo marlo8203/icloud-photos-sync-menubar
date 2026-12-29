@@ -114,7 +114,7 @@ public struct LibraryPlan {
 ///   - handledNames: names (upper case) of those files, so a library photo that came from such a file is not handled twice.
 public func makeLibraryPlan(
     listing: ICloudListing, library: [LibraryAsset], handledID7: Set<String>, handledNames: Set<String>,
-    bookkeeping: MirrorBookkeeping, mirrorDeleted: Bool, mirrorHidden: Bool
+    bookkeeping: MirrorBookkeeping, mirrorDeleted: Bool, mirrorHidden: Bool, observe: Bool = true
 ) -> LibraryPlan {
     var plan = LibraryPlan()
     plan.bookkeeping = bookkeeping
@@ -151,13 +151,15 @@ public func makeLibraryPlan(
                 absent.remove(id7)
             } else if hiddenIDs.contains(id7) {
                 absent.remove(id7)
+            } else if !observe {
+                continue
             } else if bookkeeping.libraryAbsentOnce.contains(id7) {
                 plan.unhides.append((id7, entry.localId, entry.name))
             } else {
                 absent.insert(id7)
             }
         }
-        plan.bookkeeping.libraryAbsentOnce = absent.intersection(plan.bookkeeping.libraryHidden.keys)
+        plan.bookkeeping.libraryAbsentOnce = (observe ? absent : bookkeeping.libraryAbsentOnce).intersection(plan.bookkeeping.libraryHidden.keys)
         plan.unhides.sort { $0.id7 < $1.id7 }
     }
     return plan
