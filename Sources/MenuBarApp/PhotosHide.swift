@@ -13,6 +13,21 @@ enum PhotosHide {
         case failed(String)
     }
 
+    /// The same for photos found in the library by `matchLibrary`; `count` is how many were changed.
+    static func setHidden(_ hidden: Bool, localIdentifiers: [String]) async -> Outcome {
+        guard await PHPhotoLibrary.requestAuthorization(for: .readWrite) == .authorized else { return .denied }
+        let assets = PhotosDelete.fetch(localIdentifiers)
+        let todo = assets.filter { $0.isHidden != hidden }
+        if !todo.isEmpty {
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    for asset in todo { PHAssetChangeRequest(for: asset).isHidden = hidden }
+                }
+            } catch { return .failed(error.localizedDescription) }
+        }
+        return .changed(count: todo.count, notInPhotos: localIdentifiers.count - assets.count, items: [])
+    }
+
     static func setHidden(_ hidden: Bool, _ items: [TrashCandidate]) async -> Outcome {
         guard await PHPhotoLibrary.requestAuthorization(for: .readWrite) == .authorized else { return .denied }
         let (assets, matched, missing) = await Task.detached(priority: .userInitiated) {

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import MenuBarCore
 import Network
+import Photos
 import UserNotifications
 
 @MainActor
@@ -35,6 +36,9 @@ final class AppModel: ObservableObject {
     /// photos deleted in iCloud whose files / Photos copies wait for the user's confirmation
     @Published private(set) var pendingMirror = MirrorPlan()
     @Published private(set) var mirrorStatus = ""
+    /// photos that are only in the Photos library (no file in the download folder): always wait for the user
+    @Published private(set) var pendingLibrary = LibraryPlan()
+    @Published private(set) var libraryStatus = ""
     @Published private(set) var exportStatus = ""
     /// the sign-in (password and code in the browser) is shared by the menu, notifications and the settings
     let account = AccountModel()
@@ -57,6 +61,7 @@ final class AppModel: ObservableObject {
     private var mirroredPaths: Set<String> = AppModel.loadMirrored()
     private var mirrorBookkeeping = AppModel.loadBookkeeping()
     private var mirrorProblem = false
+    private var libraryOffered = ""
     private var lastPendingSignature = ""
     private var deletedFromICloud: Set<String> = AppModel.loadDeletedFromICloud()
     private let notificationDelegate = NotificationDelegate()
@@ -855,6 +860,7 @@ final class AppModel: ObservableObject {
         mirroredPaths.formIntersection(plan.deletedPaths)  // forget files that are gone
         mirrorBookkeeping = plan.bookkeeping
         saveBookkeeping()
+        if d.bool(forKey: Prefs.mirrorLibrary) { await libraryPass(answer.listing, filePlan: plan) }
         guard !plan.isEmpty else { pendingMirror = MirrorPlan(); return }
 
         if d.bool(forKey: Prefs.confirmLargeDeletes), plan.photoCount > d.integer(forKey: Prefs.confirmThreshold) {
@@ -862,6 +868,95 @@ final class AppModel: ObservableObject {
         } else {
             await performMirror(plan)
         }
+    }
+
+    // MARK: - Photos that exist only in the Photos library: never automatic
+
+    /// Matches the iCloud lists with the library itself (name, size and date; read only) for photos that have no
+    /// file in the download folder. Whatever matches is only offered: the user confirms the list every time.
+    private func libraryPass(_ listing: ICloudListing, filePlan: MirrorPlan) async {
+        let d = UserDefaults.standard
+        guard await PHPhotoLibrary.requestAuthorization(for: .readWrite) == .authorized else {
+            libraryStatus = "Not allowed to read Photos."
+            return
+        }
+        let all = (listing.deleted ?? []) + (listing.hidden ?? [])
+        let library = await Task.detached(priority: .utility) { PhotosLibraryReader.candidates(near: all) }.value
+        let plan = makeLibraryPlan(
+            listing: listing, library: library, handledID7: filePlan.handledID7, handledNames: filePlan.handledNames,
+            bookkeeping: mirrorBookkeeping, mirrorDeleted: d.bool(forKey: Prefs.mirrorPhotos),  // these photos have no file: only Photos is meant
+            mirrorHidden: d.bool(forKey: Prefs.mirrorHidden))
+        mirrorBookkeeping = plan.bookkeeping
+        saveBookkeeping()
+        pendingLibrary = plan
+        if plan.ambiguous + plan.partial > 0 {
+            AppLog.write("library match: \(plan.ambiguous) ambiguous and \(plan.partial) partial match(es) skipped")
+        }
+        guard !plan.isEmpty else { libraryOffered = ""; return }
+        let signature = (plan.deletions + plan.hides).map(\.library.localId).sorted().joined(separator: ",")
+            + "|" + plan.unhides.map(\.localId).sorted().joined(separator: ",")
+        guard signature != libraryOffered else { return }
+        libraryOffered = signature
+        AppLog.write("waiting for confirmation: \(plan.deletions.count) to delete, \(plan.hides.count) to hide, \(plan.unhides.count) to unhide in Photos (no file on disk)")
+        notify("Photos Sync: \(plan.count) photos in Photos wait",
+               "\(plan.deletions.count) deleted, \(plan.hides.count) hidden and \(plan.unhides.count) unhidden in iCloud. "
+                   + "They have no file in the download folder, so they are never changed by themselves: open the menu to review them.")
+    }
+
+    func dismissLibraryPlan() {
+        AppLog.write("changes to photos that are only in Photos skipped by the user")
+        pendingLibrary = LibraryPlan()
+    }
+
+    /// The user confirmed the list in the review window. iCloud is not asked again; a list older than two hours is dropped.
+    func applyLibraryPlan() {
+        runSerialized { await self.performLibraryPlan() }
+    }
+
+    private func performLibraryPlan() async {
+        guard !mirroring else { return }
+        mirroring = true
+        defer { mirroring = false }
+        let plan = pendingLibrary
+        guard Date().timeIntervalSince(plan.generated) < 2 * 3600 else {
+            AppLog.write("the list of photos waiting for confirmation is out of date; it will be made again")
+            pendingLibrary = LibraryPlan()
+            libraryOffered = ""
+            return
+        }
+        func audit(_ mode: String, _ names: [(String, Int64)]) {
+            appendAudit(mode: mode, items: names.map { TrashCandidate(name: $0.0, size: 0, createdUnix: $0.1, trashedUnix: 0, path: "") })
+        }
+        var summary: [String] = []
+        if !plan.deletions.isEmpty {
+            audit("LIB-DELETE", plan.deletions.map { ($0.library.displayName, $0.library.created) })
+            switch await PhotosDelete.delete(localIdentifiers: plan.deletions.map(\.library.localId)) {
+            case .deleted(let count, _, _):
+                if count > 0 { summary.append("\(count) deleted from Photos") }
+                for m in plan.deletions { mirrorBookkeeping.markLibraryUnhidden([m.asset.id7]) }
+            case .cancelled: summary.append("Photos: cancelled"); AppLog.write("deleting from Photos was cancelled in the system dialog")
+            case .denied: libraryStatus = "Not allowed to change Photos."; return
+            case .failed(let message): AppLog.write("problem: deleting from Photos failed. \(message)"); libraryStatus = "Deleting from Photos failed, see the log."; return
+            }
+        }
+        if !plan.hides.isEmpty {
+            audit("LIB-HIDE", plan.hides.map { ($0.library.displayName, $0.library.created) })
+            if case .changed(let count, _, _) = await PhotosHide.setHidden(true, localIdentifiers: plan.hides.map(\.library.localId)) {
+                mirrorBookkeeping.markLibraryHidden(plan.hides.map { ($0.asset.id7, $0.library.localId, $0.library.displayName) })
+                if count > 0 { summary.append("\(count) hidden in Photos") }
+            } else { AppLog.write("problem: hiding in Photos failed or is not allowed") }
+        }
+        if !plan.unhides.isEmpty {
+            audit("LIB-UNHIDE", plan.unhides.map { ($0.name, 0) })
+            if case .changed(let count, _, _) = await PhotosHide.setHidden(false, localIdentifiers: plan.unhides.map(\.localId)) {
+                mirrorBookkeeping.markLibraryUnhidden(plan.unhides.map(\.id7))
+                if count > 0 { summary.append("\(count) unhidden in Photos") }
+            } else { AppLog.write("problem: unhiding in Photos failed or is not allowed") }
+        }
+        saveBookkeeping()
+        pendingLibrary = LibraryPlan()
+        libraryOffered = ""
+        if !summary.isEmpty { libraryStatus = summary.joined(separator: ", ") + " at " + Date().formatted(date: .omitted, time: .shortened) }
     }
 
     private func mirrorTargets() -> String {

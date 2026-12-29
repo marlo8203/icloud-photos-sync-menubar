@@ -281,6 +281,7 @@ private struct PhotosPane: View {
     @AppStorage(Prefs.mirrorDisk) private var mirrorDisk = false
     @AppStorage(Prefs.mirrorPhotos) private var mirrorPhotos = false
     @AppStorage(Prefs.mirrorHidden) private var mirrorHidden = false
+    @AppStorage(Prefs.mirrorLibrary) private var mirrorLibrary = false
     @AppStorage(Prefs.photosLibrary) private var photosLibrary = ""
     @AppStorage(Prefs.minAgeDays) private var minAgeDays = 0.0
     @AppStorage(Prefs.exportNewToDisk) private var exportNew = false
@@ -334,6 +335,12 @@ private struct PhotosPane: View {
                 Toggle("Hide them in Photos too (and unhide them when you unhide them)", isOn: $mirrorHidden)
                 Text("Off by default. A photo you move to “Hidden” on the iPhone is hidden in Photos here, once it is downloaded. Nothing is deleted and the file stays on the disk. When you unhide it in iCloud, the app unhides it again, but only photos it hid itself, and only after iCloud confirmed it twice in a row.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Photos that have no file on the disk") {
+                Toggle("Also look for deleted and hidden photos in the Photos library itself", isOn: $mirrorLibrary)
+                Text("Off by default. Photos that are in your Photos library but have no file in the download folder are matched by original file name, size and date (all three must agree; unclear matches are skipped). They are never changed by themselves: the menu shows a list and you confirm it every time, whatever the safety limit is. It uses the switches above for what to do (delete from Photos, hide).")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !app.libraryStatus.isEmpty { Text(app.libraryStatus).font(.callout).foregroundStyle(.secondary) }
             }
             Section("Safety") {
                 Toggle("Ask for confirmation when many photos are deleted at once (both directions)", isOn: $confirmLarge)

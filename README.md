@@ -262,6 +262,21 @@ downloaded and imported. Decisions:
   confirmation. Every hide and unhide is appended to `deletions.log` (`HIDE`, `UNHIDE`) and shown in Sync Activity.
 - Only photos whose file is in the download folder and whose copy is in Photos are hidden; others are skipped.
 
+## Photos that have no file on the disk
+
+Most photos in your Photos library may have no file in `~/Pictures/iCloud` any more (or never had). A fourth switch,
+**off** by default (*Also look for deleted and hidden photos in the Photos library itself*), matches iCloud's
+*Recently Deleted* and *Hidden* directly against the library with PhotoKit (read only): same **original file name, same
+size and same date (within 2 minutes)** — or the iCloud id in the file name. IMG_xxxx names repeat, so anything unclear
+(several candidates, one library photo fitting two iCloud photos, size missing or different) is skipped and counted.
+These photos are **never changed automatically**, whatever the safety limit is: the menu shows *N photos in Photos wait
+for you…*, the review window lists each photo with the reason it matched, and only the button *Apply* acts (macOS asks
+once more before deleting). The audit lines are `LIB-DELETE`, `LIB-HIDE`, `LIB-UNHIDE` in `deletions.log`. What is done
+follows the other switches: *Delete them from Photos* for deleted photos, *Hide them in Photos too* for hidden ones;
+unhiding only applies to photos the app hid itself. A photo that also has a file is handled once, by the file.
+`swift run mirror-cli --listing listing.json --library` prints this plan (and `--library-json` does it with a saved
+library list); it never asks for permission to read Photos.
+
 ## When something goes wrong
 
 The header only says *Sync problem*; the details are written to the log (*three dots, Open log*), where the app also

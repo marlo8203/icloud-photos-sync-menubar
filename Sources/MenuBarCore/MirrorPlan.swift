@@ -6,8 +6,26 @@ public struct MirrorBookkeeping: Codable, Equatable {
     public var hiddenByApp: [String: TrashCandidate] = [:]
     /// id7 of photos that were missing from iCloud's Hidden list in the last pass.
     public var absentOnce: Set<String> = []
+    /// The same for photos that have no file and were found in the Photos library itself.
+    public var libraryHidden: [String: LibraryHidden] = [:]
+    public var libraryAbsentOnce: Set<String> = []
+
+    public struct LibraryHidden: Codable, Equatable {
+        public let localId: String
+        public let name: String
+        public init(localId: String, name: String) { self.localId = localId; self.name = name }
+    }
 
     public init() {}
+
+    // files written by an earlier version of the app have no library fields
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hiddenByApp = try c.decodeIfPresent([String: TrashCandidate].self, forKey: .hiddenByApp) ?? [:]
+        absentOnce = try c.decodeIfPresent(Set<String>.self, forKey: .absentOnce) ?? []
+        libraryHidden = try c.decodeIfPresent([String: LibraryHidden].self, forKey: .libraryHidden) ?? [:]
+        libraryAbsentOnce = try c.decodeIfPresent(Set<String>.self, forKey: .libraryAbsentOnce) ?? []
+    }
 
     public mutating func markHidden(_ items: [(id7: String, item: TrashCandidate)]) {
         for entry in items { hiddenByApp[entry.id7] = entry.item }
@@ -15,6 +33,14 @@ public struct MirrorBookkeeping: Codable, Equatable {
 
     public mutating func markUnhidden(_ id7s: [String]) {
         for id7 in id7s { hiddenByApp[id7] = nil; absentOnce.remove(id7) }
+    }
+
+    public mutating func markLibraryHidden(_ items: [(id7: String, localId: String, name: String)]) {
+        for entry in items { libraryHidden[entry.id7] = LibraryHidden(localId: entry.localId, name: entry.name) }
+    }
+
+    public mutating func markLibraryUnhidden(_ id7s: [String]) {
+        for id7 in id7s { libraryHidden[id7] = nil; libraryAbsentOnce.remove(id7) }
     }
 }
 
@@ -30,6 +56,9 @@ public struct MirrorPlan {
     public var bookkeeping = MirrorBookkeeping()
     /// Every local file that belongs to a photo that is deleted in iCloud now, handled or not.
     public var deletedPaths: Set<String> = []
+    /// iCloud photos (id7) that have a file in the download folder, and the names of those files (upper case)
+    public var handledID7: Set<String> = []
+    public var handledNames: Set<String> = []
     public var generated = Date()
 
     public init() {}
@@ -62,6 +91,12 @@ public func makeMirrorPlan(
 
     let deleted = listing.deleted ?? []
     let deletedIDs = Set(deleted.map(\.id7))
+
+    for asset in deleted + (listing.hidden ?? []) {
+        let found = files.files(for: asset, useID7: useID7)
+        if !found.isEmpty { plan.handledID7.insert(asset.id7) }
+        for file in found { plan.handledNames.insert(file.name.uppercased()) }
+    }
 
     if mirrorDeleted {
         for asset in deleted {

@@ -162,3 +162,100 @@ private func plan(_ l: ICloudListing, _ files: [LocalFile], useID7: Bool = true,
         #expect(plan(l, files, deleted: true, hidden: false).hides.isEmpty)
     }
 }
+
+// MARK: - photos that exist only in the Photos library (mocked library, no PhotoKit)
+
+private func lib(_ id: String, _ name: String, size: Int64? = 100, created: Int64 = 1_700_000_000, hidden: Bool = false) -> LibraryAsset {
+    LibraryAsset(localId: id, resources: [LibraryResource(name: name, size: size)], created: created, isHidden: hidden)
+}
+
+@Suite struct LibraryMatchTests {
+    @Test func sameNameSizeAndDateMatches() {
+        let a = asset("AAAA1111", "IMG_7175.PNG", size: 100)
+        let r = matchLibrary(icloud: [a], library: [lib("L1", "img_7175.png", created: 1_700_000_090)])
+        #expect(r.matches.map(\.library.localId) == ["L1"])
+    }
+
+    @Test func differentSizeIsPartialAndNeverMatched() {
+        let a = asset("AAAA1111", "IMG_7175.PNG", size: 100)
+        let r = matchLibrary(icloud: [a], library: [lib("L1", "IMG_7175.PNG", size: 101)])
+        #expect(r.matches.isEmpty && r.partial.count == 1)
+        #expect(matchLibrary(icloud: [a], library: [lib("L1", "IMG_7175.PNG", size: nil)]).matches.isEmpty)
+    }
+
+    @Test func dateOutsideTheToleranceIsNoMatch() {
+        let a = asset("AAAA1111", "IMG_7175.PNG")
+        #expect(matchLibrary(icloud: [a], library: [lib("L1", "IMG_7175.PNG", created: 1_700_000_121)]).matches.isEmpty)
+    }
+
+    @Test func twoCandidatesAreAmbiguous() {
+        let a = asset("AAAA1111", "IMG_7175.PNG")
+        let r = matchLibrary(icloud: [a], library: [lib("L1", "IMG_7175.PNG"), lib("L2", "IMG_7175.PNG", created: 1_700_000_010)])
+        #expect(r.matches.isEmpty && r.ambiguous.count == 1)
+    }
+
+    @Test func oneLibraryPhotoFittingTwoICloudPhotosIsAmbiguousForBoth() {
+        let a = asset("AAAA1111", "IMG_7175.PNG"), b = asset("BBBB2222", "IMG_7175.PNG")
+        let r = matchLibrary(icloud: [a, b], library: [lib("L1", "IMG_7175.PNG")])
+        #expect(r.matches.isEmpty && r.ambiguous.count == 2)
+    }
+
+    @Test func id7InTheLibraryNameIsExact() {
+        let a = asset("AAAA1111", "IMG_7175.PNG", size: 5)
+        let r = matchLibrary(icloud: [a], library: [lib("L1", "IMG_7175_\(a.id7).PNG", size: 9, created: 5)])
+        #expect(r.matches.count == 1)
+    }
+
+    @Test func aPhotoWithAFileIsHandledOnce() {
+        let a = asset("AAAA1111", "IMG_7175.PNG")
+        let l = lib("L1", "IMG_7175_\(a.id7).PNG")
+        let p = makeLibraryPlan(listing: listing(deleted: [a]), library: [l], handledID7: [a.id7], handledNames: [],
+                                bookkeeping: MirrorBookkeeping(), mirrorDeleted: true, mirrorHidden: true)
+        #expect(p.isEmpty)
+        let q = makeLibraryPlan(listing: listing(deleted: [a]), library: [l], handledID7: [], handledNames: [l.resources[0].name.uppercased()],
+                                bookkeeping: MirrorBookkeeping(), mirrorDeleted: true, mirrorHidden: true)
+        #expect(q.isEmpty)
+    }
+
+    @Test func fileBasedPlanReportsWhatItHandles() {
+        let a = asset("AAAA1111")
+        let f = file("IMG_1_\(a.id7).HEIC")
+        let p = plan(listing(deleted: [a]), [f])
+        #expect(p.handledID7 == [a.id7] && p.handledNames == [f.name.uppercased()])
+    }
+
+    @Test func deletedHiddenAndUnhidePlan() {
+        let d = asset("DDDD1111", "IMG_1.PNG"), h = asset("HHHH2222", "IMG_2.PNG"), both = asset("BBBB3333", "IMG_3.PNG")
+        let library = [lib("L1", "IMG_1.PNG"), lib("L2", "IMG_2.PNG"), lib("L3", "IMG_3.PNG")]
+        let p = makeLibraryPlan(listing: listing(deleted: [d, both], hidden: [h, both]), library: library, handledID7: [],
+                                handledNames: [], bookkeeping: MirrorBookkeeping(), mirrorDeleted: true, mirrorHidden: true)
+        #expect(p.deletions.map(\.library.localId) == ["L1", "L3"])
+        #expect(p.hides.map(\.library.localId) == ["L2"])
+    }
+
+    @Test func switchesAndAlreadyHiddenAreRespected() {
+        let h = asset("HHHH2222", "IMG_2.PNG")
+        let hiddenAlready = [lib("L2", "IMG_2.PNG", hidden: true)]
+        #expect(makeLibraryPlan(listing: listing(hidden: [h]), library: hiddenAlready, handledID7: [], handledNames: [],
+                                bookkeeping: MirrorBookkeeping(), mirrorDeleted: true, mirrorHidden: true).isEmpty)
+        #expect(makeLibraryPlan(listing: listing(hidden: [h]), library: [lib("L2", "IMG_2.PNG")], handledID7: [], handledNames: [],
+                                bookkeeping: MirrorBookkeeping(), mirrorDeleted: true, mirrorHidden: false).isEmpty)
+    }
+
+    @Test func libraryUnhideNeedsTwoPassesAndOnlyForWhatTheAppHid() {
+        var book = MirrorBookkeeping()
+        book.markLibraryHidden([("HHHH", "L2", "IMG_2.PNG")])
+        let first = makeLibraryPlan(listing: listing(hidden: []), library: [], handledID7: [], handledNames: [],
+                                    bookkeeping: book, mirrorDeleted: true, mirrorHidden: true)
+        #expect(first.unhides.isEmpty && first.bookkeeping.libraryAbsentOnce == ["HHHH"])
+        let second = makeLibraryPlan(listing: listing(hidden: []), library: [], handledID7: [], handledNames: [],
+                                     bookkeeping: first.bookkeeping, mirrorDeleted: true, mirrorHidden: true)
+        #expect(second.unhides.map(\.localId) == ["L2"])
+    }
+
+    @Test func oldBookkeepingFilesStillLoad() throws {
+        let old = #"{"hiddenByApp": {}, "absentOnce": ["x"]}"#
+        let book = try JSONDecoder().decode(MirrorBookkeeping.self, from: Data(old.utf8))
+        #expect(book.absentOnce == ["x"] && book.libraryHidden.isEmpty)
+    }
+}

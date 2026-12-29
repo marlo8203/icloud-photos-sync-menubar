@@ -21,6 +21,7 @@ struct ICloudpdMenuBarApp: App {
 
         Window("Photos Sync Settings", id: "settings") { SettingsView().environmentObject(model) }
         Window("iCloud deletions", id: "review") { DeleteReviewView().environmentObject(model) }
+        Window("Photos only in Photos", id: "library") { LibraryReviewView().environmentObject(model) }
     }
 }
 
@@ -105,6 +106,10 @@ struct PanelView: View {
             if !model.pendingMirror.isEmpty {
                 PanelButton(title: "\(model.pendingMirror.photoCount) iCloud changes wait…",
                             icon: "exclamationmark.triangle") { model.confirmMirrorInteractively() }
+            }
+            if !model.pendingLibrary.isEmpty {
+                PanelButton(title: "\(model.pendingLibrary.count) photos in Photos wait for you…",
+                            icon: "exclamationmark.triangle") { show("library") }
             }
             if model.needsInput {
                 PanelButton(title: model.state == .needsMFA ? "Enter code…" : "Enter password…",
