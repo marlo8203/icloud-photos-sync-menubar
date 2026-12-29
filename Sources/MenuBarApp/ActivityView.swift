@@ -132,6 +132,8 @@ private struct ActivityRow: View {
         case .deletedICloud: return "Deleted from iCloud · \(time)"
         case .deletedPhotos: return "Deleted from Photos · \(time)"
         case .trashedDisk: return "Moved to Trash · \(time)"
+        case .hiddenPhotos: return "Hidden in Photos · \(time)"
+        case .unhiddenPhotos: return "Unhidden in Photos · \(time)"
         case .savedFromPhotos: return "Saved from Photos · \(time)"
         case .downloaded: break
         }

@@ -49,9 +49,34 @@ enum PhotosDelete {
         }
     }
 
-    /// Photos whose original file name is `name` and whose date is close to `unix`.
-    private static func assetsNamed(_ name: String, around unix: TimeInterval) -> [PHAsset] {
+    /// Deletes photos of the library that were found by `matchLibrary` (macOS asks for its own confirmation).
+    static func delete(localIdentifiers: [String]) async -> Outcome {
+        await MainActor.run { NSApp.activate(ignoringOtherApps: true) }
+        guard await PHPhotoLibrary.requestAuthorization(for: .readWrite) == .authorized else { return .denied }
+        let assets = fetch(localIdentifiers)
+        guard !assets.isEmpty else { return .deleted(count: 0, notInPhotos: localIdentifiers.count, items: []) }
+        do {
+            try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(assets as NSArray) }
+            return .deleted(count: assets.count, notInPhotos: localIdentifiers.count - assets.count, items: [])
+        } catch {
+            let ns = error as NSError
+            if ns.domain == PHPhotosErrorDomain, ns.code == PHPhotosError.userCancelled.rawValue { return .cancelled }
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    static func fetch(_ localIdentifiers: [String]) -> [PHAsset] {
         let options = PHFetchOptions()
+        options.includeHiddenAssets = true
+        var assets: [PHAsset] = []
+        PHAsset.fetchAssets(withLocalIdentifiers: localIdentifiers, options: options).enumerateObjects { asset, _, _ in assets.append(asset) }
+        return assets
+    }
+
+    /// Photos whose original file name is `name` and whose date is close to `unix`.
+    static func assetsNamed(_ name: String, around unix: TimeInterval) -> [PHAsset] {
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = true  // a photo hidden in Photos can be deleted or unhidden too
         options.predicate = NSPredicate(
             format: "creationDate >= %@ AND creationDate <= %@",
             Date(timeIntervalSince1970: unix - dateTolerance) as NSDate,

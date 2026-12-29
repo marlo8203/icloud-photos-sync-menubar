@@ -24,6 +24,18 @@ enum Launcher {
         return process
     }
 
+    /// Runs a Python script with the same Python and icloudpd sources as `makeProcess`.
+    static func runPython(args: [String], timeout: TimeInterval) async -> (Int32, String) {
+        await runOnce(args: args, timeout: timeout, process: pythonProcess(args: args))
+    }
+
+    /// A process for a script of our own: the Python of icloudpd, with its libraries and sources.
+    static func pythonProcess(args: [String]) -> Process {
+        let process = makeProcess(args: [])
+        process.arguments = ["-W", "ignore"] + args
+        return process
+    }
+
     static func commonArgs() -> [String] {
         let d = UserDefaults.standard
         return ["-d", d.string(forKey: Prefs.directory) ?? "", "-u", d.string(forKey: Prefs.username) ?? "",
@@ -79,10 +91,10 @@ enum Launcher {
     }
 
     /// One-shot run (used for --delete-list). Returns exit code and combined output.
-    static func runOnce(args: [String], timeout: TimeInterval = 600,
+    static func runOnce(args: [String], timeout: TimeInterval = 600, process prepared: Process? = nil,
                         onStart: ((Process) -> Void)? = nil) async -> (Int32, String) {
         await withCheckedContinuation { continuation in
-            let process = makeProcess(args: args)
+            let process = prepared ?? makeProcess(args: args)
             let pipe = Pipe()
             process.standardOutput = pipe
             process.standardError = pipe

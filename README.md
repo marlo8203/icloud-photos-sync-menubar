@@ -16,6 +16,7 @@ delete from iCloud (and the disk) the photos you delete in Photos.
 - [Saving photos you add to Photos](#saving-photos-you-add-to-photos)
 - [Deleting what you deleted in Photos](#deleting-what-you-deleted-in-photos)
 - [Deleting what you deleted in iCloud](#deleting-what-you-deleted-in-icloud)
+- [Hiding what you hid in iCloud](#hiding-what-you-hid-in-icloud)
 - [When something goes wrong](#when-something-goes-wrong)
 - [Where the app keeps its data](#where-the-app-keeps-its-data)
 - [How it works](#how-it-works)
@@ -207,8 +208,8 @@ in Photos. Two separate switches in **Apple Photos** settings, both **off** by d
 - *Delete them from the disk automatically (moves the files to the Trash)*
 - *Delete them from Photos automatically (macOS asks you to confirm)*
 
-After every sync the app asks `icloudpd` which downloaded files belong to photos in iCloud's *Recently Deleted* (a dry
-run of `--auto-delete`, so nothing is deleted by `icloudpd` itself), and then:
+After every sync the app asks iCloud which photos are in *Recently Deleted* (see [How it finds out](#how-it-finds-out)),
+finds the downloaded files that belong to them, and then:
 
 - moves those files to the Trash, and/or
 - deletes the photos from the Photos library through PhotoKit. **macOS shows its own confirmation dialog every time**,
@@ -221,6 +222,140 @@ again.
 
 Both directions together mean full mirroring: a photo you delete from iCloud with the review window lands in iCloud's
 *Recently Deleted*, and with these switches on it disappears from the disk and from Photos as well.
+
+### How it finds out
+
+`icloudpd` itself no longer reports deleted photos (since 1.36 `--auto-delete` needs a complete scan and keeps its own
+manifest), so the app carries a small read-only Python script, `helper/icloud_lists.py`. It runs with the Python and
+the libraries of `icloudpd` and prints the photos in iCloud's *Recently Deleted* and *Hidden* as JSON. It is built to be
+gentle with Apple's servers:
+
+- It only reuses the session `icloudpd` saved in `~/.pyicloud`. It **never asks for or uses a password**; when the
+  session is no longer valid it stops after one request and the app says that you need to sign in again.
+- The app runs it **once per sync pass**, and the script refuses (without any network request) to run again within five
+  minutes. It makes no retries. After any error (HTTP 503, network, API) it refuses for an hour, doubling up to 24 hours
+  while the errors go on (`icloud-lists-state.json`).
+- A list is only used when it was read to its end. A garbled or partial answer changes nothing.
+- A refusal to ask again so soon is normal, not a problem: the log gets an `info:` line and the pass uses the list of the
+  last successful run when it is younger than two hours (`icloud-lists-last.json`), so a switch you turn on later, or
+  *Sync now* right after a pass, works without another request. A saved list never counts as a second absence for
+  unhiding.
+
+Photos are matched to the downloaded files by the end of the file name: with `--file-match-policy name-id7` (Settings,
+Download) the name ends with the first 7 characters of the base64 of the iCloud id, which is exact. With another
+policy the app falls back to name and size, which can mis-match two photos that share both. Use `name-id7`.
+
+The check cannot see photos that left *Recently Deleted* before the app looked (iCloud keeps them about 30 days, and
+*Delete All* there empties it at once): such a photo stays on the Mac.
+
+## Hiding what you hid in iCloud
+
+A third switch in **Apple Photos** settings, **off** by default: *Hide them in Photos too*. A photo you move to *Hidden*
+on the iPhone (or iCloud.com) is hidden in the Photos library on the Mac (`PHAssetChangeRequest.isHidden`) once it is
+downloaded and imported. Decisions:
+
+- **Nothing is deleted** and the **file stays** in the download folder: hiding is a privacy setting, not a removal, and
+  the copy on the disk is not the Photos library. (`icloudpd` does not list hidden photos, so it does not download
+  them again, and the app does not import the file twice.)
+- **Unhiding**: when a photo the app hid is no longer in iCloud's *Hidden*, the app unhides it in Photos. It only
+  touches photos it hid itself (`mirrored-hidden.json`), and only when the photo was missing from *Hidden* in **two
+  passes in a row**, so one odd answer of iCloud cannot undo anything. A photo you unhide in Photos by hand while it is
+  still hidden in iCloud is not hidden again.
+- A photo that is both hidden and deleted counts as deleted.
+- The same safety limit applies: more than N changes (deleted + hidden + unhidden photos) in one look wait for your
+  confirmation. Every hide and unhide is appended to `deletions.log` (`HIDE`, `UNHIDE`) and shown in Sync Activity.
+- Only photos whose file is in the download folder and whose copy is in Photos are hidden; others are skipped.
+
+## Deleting for good on the Mac
+
+Two gaps of *Deleting what you deleted in Photos* are closed here.
+
+**A photo that never showed up in the trash.** The app finds Mac deletions in the trash of Photos, which it looks at
+about a minute after Photos changed. If you emptied *Recently Deleted* in Photos before that, the photo was never seen
+and stayed active in iCloud. Now the app also reads PhotoKit's **persistent change history** (its own token,
+`photos-delete-token.data`) and keeps a small index of the photos of the download folder (`photos-asset-index.json`:
+local identifier → name, size, date), so a deleted photo can be named after it is gone. Such photos take the same
+path as the others (the classification above, then `--delete-list`); they are remembered in `history-deletions.json`
+until handled. Only photos that came from the download folder are known; the first look only builds the index, and
+if Photos has dropped the history, deletions in between cannot be known (logged).
+
+**Purging in iCloud (irreversible, off by default).** Deleting for good on the Mac does not remove the photo from
+iCloud's *Recently Deleted*; Apple does that after about 30 days. A switch (*Offer to remove them from iCloud's Recently
+Deleted for good*) lets the review window offer it for a photo that (1) is in iCloud's *Recently Deleted* in the newest
+helper list (younger than two hours), and (2) was reported deleted by the change history (so it was deleted for good on
+the Mac, not merely trashed). Never automatic: the window shows *deleted permanently on the Mac: remove from iCloud for
+good (cannot be undone)*; its own button opens a warning dialog; the audit lines are `PURGE` in `deletions.log`.
+
+The write is a separate tool, `helper/icloud_purge.py`; `icloud_lists.py` stays read-only. It reads *Recently Deleted*,
+takes only photos whose id7 matches exactly one photo that is marked deleted and not yet purged, and sends **one request
+per photo** (`records/modify`, an `update` of the `CPLAsset` with its `recordChangeTag`, field `isExpunged` set to 1; see
+`python3 helper/icloud_purge.py --print-shape`), without retries, with a pause between photos; the first error stops
+everything, and the tool backs off after a failure. **This request is unverified**: no public source documents how
+iCloud purges a photo. The shape follows the request icloudpd uses to delete one (`isDeleted`), and `isExpunged` /
+`dateExpunged` are fields the iCloud web client lists for a `CPLAsset`. It has never been sent to iCloud; try it
+first with one dedicated test photo.
+
+## Photos that have no file on the disk
+
+Most photos in your Photos library may have no file in `~/Pictures/iCloud` any more (or never had). A fourth switch,
+**off** by default (*Also look for deleted and hidden photos in the Photos library itself*), matches iCloud's
+*Recently Deleted* and *Hidden* directly against the library with PhotoKit (read only): same **original file name, same
+size and same date (within 2 minutes)** — or the iCloud id in the file name. IMG_xxxx names repeat, so anything unclear
+(several candidates, one library photo fitting two iCloud photos, size missing or different) is skipped and counted.
+These photos are **never changed automatically**, whatever the safety limit is: the menu shows *N photos in Photos wait
+for you…*, the review window lists each photo with the reason it matched, and only the button *Apply* acts (macOS asks
+once more before deleting). The audit lines are `LIB-DELETE`, `LIB-HIDE`, `LIB-UNHIDE` in `deletions.log`. What is done
+follows the other switches: *Delete them from Photos* for deleted photos, *Hide them in Photos too* for hidden ones;
+unhiding only applies to photos the app hid itself. A photo that also has a file is handled once, by the file.
+`swift run mirror-cli --listing listing.json --library` prints this plan (and `--library-json` does it with a saved
+library list); it never asks for permission to read Photos.
+
+## Photos that vanished from iCloud
+
+A photo you delete **permanently** (from *Recently Deleted*, or *Delete All* there) is in no list of iCloud any more, so
+nothing above can see it. A fifth switch, **off** by default (*Offer to delete photos that are gone from iCloud
+entirely*), finds such photos by absence, in two ways:
+
+- **Recent photos, fast.** Every pass the helper also lists the newest 300 active photos (`--recent-active`, three
+  pages, same run and cool-down as *Recently Deleted* and *Hidden*). The window counts only when its dates are in
+  descending order and it is complete. A downloaded file (its date is the capture date) whose date lies strictly
+  inside the window (newer than its oldest photo plus one day) and whose id7 is in neither the window nor *Recently
+  Deleted* nor *Hidden* is absent; **two observations at least 45 minutes apart** make it a candidate, one where it is
+  present resets it. Reason shown: *deleted permanently on the iPhone (not in Recently Deleted)*.
+- **Older photos, slowly (safety net).**
+
+- Once a week (the helper refuses to do it more often: `--active`, its own 7-day guard and back-off) the helper reads
+  the **whole active library** and returns the id7 of every photo, together with *Recently Deleted* and *Hidden* from the
+  same run. The read is slow on purpose (pages one after the other, with pauses, no retries, saved session only).
+- The list is only used when the number of photos listed equals the number iCloud reports **before and after** reading.
+  iCloud sometimes counts more than it lists (icloudpd issues #1523, #1562, #1572); then the helper says
+  `active_complete: false`, gives no list and the run counts for nothing.
+  A downloaded file (`..._<id7>.<ext>`, the id7 starts with `Q`) is **absent** when its id7 is in none of the three
+  lists. It is offered only after it was absent in **two complete full-library reads at least 20 hours apart (in practice a week)**; one run where it is
+  present resets it, and a partial, failed or skipped run changes nothing. A run where more than half of the files
+  (at least 10) are absent counts no absence at all, because that points to a wrong list. A collision between two
+  id7 values can only make a photo look *present*, never gone.
+- A file that was never seen present counts only if it was downloaded before the first complete run (it came from
+  iCloud, so it was there once); a file that arrives later has to be seen present first.
+- Only for the main library (no *Library* setting) and the file match policy `name-id7`.
+- **Never automatic**: the review window lists the files with the reason *gone from iCloud, probably deleted
+  permanently*. *Apply* deletes the photo from Photos (macOS asks) and moves the file to the Trash; if you cancel the
+  macOS dialog the file stays. Audit lines `GONE-DELETE` in `deletions.log`; the observations are in
+  `gone-observations.json`.
+- The app does not use `icloudpd --auto-delete` for this.
+
+### Deleting in Photos → deleting in iCloud without reading the whole library
+
+Before `icloudpd --delete-list` is called, every photo is classified with the newest list of iCloud (the saved
+`icloud-lists-last.json` if it is younger than two hours, otherwise this pass's own helper run): in *Recently Deleted*
+→ already deleted; *Hidden* → left alone (`--delete-list` cannot reach hidden photos); gone (absent from the window while
+its date is inside it, or two complete library reads) → nothing to ask; present in the window → sent. Each skipped photo
+gets one `info:` line with the reason. Without a usable list the photo waits for the next pass (its file is not moved to
+the Trash either). Without this, `--delete-list` reads the whole library to look for a photo that is not there. A run
+that ended with only `not_found`, or that was killed by our own stop or unlink (SIGTERM), is never retried.
+
+`swift run mirror-cli --listing docs/examples/gone-listing.json --directory docs/examples/files --gone-state
+docs/examples/gone-state.json` prints such a plan from saved files without touching anything.
 
 ## When something goes wrong
 
@@ -244,7 +379,7 @@ minutes.
 |---|---|
 | `~/Library/Logs/icloudpd-menubar/icloudpd.log` | `icloudpd` output and the app's own messages |
 | `~/Library/Logs/icloudpd-menubar/deletions.log` | audit log of dry runs, deletions and moves to the Trash |
-| `~/Library/Application Support/icloudpd-menubar/` | `activity.json` (history), `imported.json`, `deleted-from-icloud.json`, `mirrored-from-icloud.json`, `photos-change-token.data` |
+| `~/Library/Application Support/icloudpd-menubar/` | `activity.json` (history), `imported.json`, `deleted-from-icloud.json`, `mirrored-from-icloud.json`, `mirrored-hidden.json` (photos the app hid), `gone-observations.json`, `mac-deleted.json`, `history-deletions.json`, `photos-asset-index.json`, `photos-delete-token.data`, `icloud-purge-state.json`, `icloud-lists-last.json` (last list), `icloud-lists-state.json` (back-off of the helper), `photos-change-token.data` |
 | `~/.pyicloud/` | the iCloud session, written by `icloudpd` |
 | macOS preferences, `com.marlo.icloudpd-menubar` | the settings |
 
@@ -258,8 +393,9 @@ Photos Sync (SwiftUI)
   ├─ acts     POST /resume (Sync now)                   ends the waiting period
   ├─ reads    Photos.sqlite (a copy)                    what is in Recently Deleted
   ├─ runs     icloudpd --delete-list FILE               deletes the matches in iCloud
-  ├─ runs     icloudpd --auto-delete --dry-run          lists the files of photos deleted in iCloud
+  ├─ runs     helper/icloud_lists.py (read only)        photos in iCloud's Recently Deleted and Hidden
   ├─ deletes  PhotoKit (macOS confirms)                 photos from Photos
+  ├─ hides    PhotoKit (isHidden)                       photos hidden in iCloud, and unhides them
   ├─ imports  osascript → Photos                        new downloads
   └─ saves    PhotoKit change history                   photos you add to Photos, to the download folder
 ```
@@ -275,13 +411,19 @@ Photos Sync (SwiftUI)
 ```bash
 ./build_app.sh [output-dir]      # default: ./build → "Photos Sync.app"
 swift run candidates-cli         # prints what the app would offer for deletion (read only)
+swift test                       # unit tests of the matching and of the plan (Swift Testing)
+python3 -m unittest discover -s helper   # tests of the iCloud helper (fakes, no network)
+python3 helper/icloud_lists.py --username YOU > listing.json   # one read-only look at iCloud
+swift run mirror-cli --listing listing.json   # what the app would do for it (touches nothing)
 ```
 
 - The Swift package builds in `~/Library/Caches/icloudpd-menubar/build` and not in this folder, because a synced folder
   (OneDrive, iCloud Drive) corrupts SwiftPM's build database. Set `SCRATCH_PATH` to change it.
 - The app icon is the icon of the Apple Photos app, copied from `/System/Applications/Photos.app` while building. It is
   not part of this repository; if it is missing, a generated icon is used.
-- The Python side (`--delete-list`, the status API) is tested in the `icloudpd` pull requests above.
+- The Python side of `icloudpd` (`--delete-list`, the status API) is tested in the `icloudpd` pull requests above.
+- Not covered by tests: PhotoKit itself (deleting, hiding and unhiding in a real Photos library) and the real iCloud;
+  both were only exercised by hand.
 - The screenshots in `docs/images` were taken from a demo instance with made-up data. The environment variables
   `PHOTOSSYNC_HOME` (folder for the app's own data) and `PHOTOSSYNC_DOC` (open a window or pane at start, such as
   `settings:photos`, `review` or `activity`) exist for that and are not needed in normal use.

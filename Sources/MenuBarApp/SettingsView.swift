@@ -280,6 +280,10 @@ private struct PhotosPane: View {
     @AppStorage(Prefs.confirmThreshold) private var threshold = 20
     @AppStorage(Prefs.mirrorDisk) private var mirrorDisk = false
     @AppStorage(Prefs.mirrorPhotos) private var mirrorPhotos = false
+    @AppStorage(Prefs.mirrorHidden) private var mirrorHidden = false
+    @AppStorage(Prefs.mirrorLibrary) private var mirrorLibrary = false
+    @AppStorage(Prefs.mirrorGone) private var mirrorGone = false
+    @AppStorage(Prefs.purgeICloud) private var purgeICloud = false
     @AppStorage(Prefs.photosLibrary) private var photosLibrary = ""
     @AppStorage(Prefs.minAgeDays) private var minAgeDays = 0.0
     @AppStorage(Prefs.exportNewToDisk) private var exportNew = false
@@ -328,6 +332,27 @@ private struct PhotosPane: View {
                 if !app.mirrorStatus.isEmpty {
                     Text(app.mirrorStatus).font(.callout).foregroundStyle(.secondary)
                 }
+            }
+            Section("When you hide photos in iCloud") {
+                Toggle("Hide them in Photos too (and unhide them when you unhide them)", isOn: $mirrorHidden)
+                Text("Off by default. A photo you move to “Hidden” on the iPhone is hidden in Photos here, once it is downloaded. Nothing is deleted and the file stays on the disk. When you unhide it in iCloud, the app unhides it again, but only photos it hid itself, and only after iCloud confirmed it twice in a row.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Photos that have no file on the disk") {
+                Toggle("Also look for deleted and hidden photos in the Photos library itself", isOn: $mirrorLibrary)
+                Text("Off by default. Photos that are in your Photos library but have no file in the download folder are matched by original file name, size and date (all three must agree; unclear matches are skipped). They are never changed by themselves: the menu shows a list and you confirm it every time, whatever the safety limit is. It uses the switches above for what to do (delete from Photos, hide).")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !app.libraryStatus.isEmpty { Text(app.libraryStatus).font(.callout).foregroundStyle(.secondary) }
+            }
+            Section("Photos that vanished from iCloud") {
+                Toggle("Offer to delete photos that are gone from iCloud entirely", isOn: $mirrorGone)
+                Text("Off by default. Photos permanently deleted from “Recently Deleted” are in no list any more. Recent photos are checked against the newest 300 photos of iCloud on every pass: one that is in no list in two passes at least 45 minutes apart is offered. For older photos the app reads the whole iCloud library once a week (one slow, careful read, only when the count agrees with what iCloud reports) and offers a photo that is in no list in two such reads. The review window offers them to delete from Photos and move the file to the Trash. Never automatic, whatever the safety limit is. Needs the file match policy name-id7 and the main library.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("When you delete photos for good on the Mac") {
+                Toggle("Offer to remove them from iCloud's Recently Deleted for good", isOn: $purgeICloud)
+                Text("Off by default. Deleting in Photos' Recently Deleted does not remove the photo from iCloud's Recently Deleted (Apple does that after about 30 days). With this switch the review window offers to purge such photos, one request each, after a warning. It cannot be undone, is never automatic, and its request to iCloud is untested: try it with one test photo first.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Safety") {
                 Toggle("Ask for confirmation when many photos are deleted at once (both directions)", isOn: $confirmLarge)
